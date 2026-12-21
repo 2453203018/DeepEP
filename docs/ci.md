@@ -16,10 +16,40 @@ CPU 版 PyTorch 用于运行 CPU tensor 和 runtime mock 测试。NPU package �
 
 ## 单机 NPU runner 的准备
 
-在仓库 Settings → Actions → Runners 注册或编辑标签。PR 的 `quick`、`full` 和 Daily 作业都要求
-`self-hosted`、`linux`、`ascend950`、`deepep-ci` 四个标签，测试环境需支持 Direct MTE 和 MegaMoE。
-PR 的 `auto` 作业额外要求 `deepep-auto-ht`，由能自动识别为 `mesh_clos` 的 A5 HT 环境接收。
-各台机器使用各自服务账号下的 `~/deepep-ci/runner.env`。
+PR 和 Nightly 的 NPU 作业按测试模式选择 runner。
+
+- PR 和 Nightly 的 `quick` 和 `full` 要求 runner 带有 `linux-amd64-a5-4` 标签，测试环境需支持 Direct MTE 和 MegaMoE。
+- PR 的 `auto` 要求 runner 同时带有 `self-hosted`、`linux`、`ascend950`、`deepep-ci` 和 `deepep-auto-ht` 五个标签。
+  测试环境需支持 A5 HT，且 DeepEP 能在该环境中自动识别出 `mesh_clos` 拓扑。
+
+### quick 和 full 的容器配置
+
+工作流使用昇腾镜像仓库的 `swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12`。
+无论是否挂载 `~/deepep-ci/runner.env`，容器都只使用平台通过 `ASCEND_VISIBLE_DEVICES` 分配的卡。
+默认使用全部分配的卡。自定义配置中的 `DEEPEP_CI_DEVICES` 填物理卡号，可按 rank 顺序指定其中的 2、4 或 8 张卡。
+卡号重复或超出分配范围时，检查会报错。
+
+`linux-amd64-a5-4` 上，分配列表的顺序需与容器逻辑设备号一致。CI 在报告中记录物理卡号，将对应的逻辑号传给 CANN。
+例如平台分配 `4,5,6,7` 时，默认使用逻辑号 `0,1,2,3`。若配置 `DEEPEP_CI_DEVICES=6,7`，
+EP2 直接使用逻辑号 `2,3`。
+
+已有配置文件时，作业直接使用它。文件缺失时，工作流在容器内生成以下配置。
+
+- 加载 `/usr/local/Ascend/ascend-toolkit/set_env.sh`，使用镜像内的 `python3`、Torch 和 torch_npu。
+- 从 PyPI 安装仓库指定版本的构建和测试依赖。如果镜像没有 Ninja，作业会在临时目录安装 Ninja 1.13.0，
+  供 CMake 构建图测试检查设备库输出。
+- 使用端口 19090 和 19091，锁文件放在本次作业的临时构建目录下。
+
+作业在容器的 `/tmp` 下构建 SHMEM SDK、安装 wheel 并执行验证。
+虚拟环境和测试目录含有指向外部文件的软链接，runner 无法同步这些链接。
+工作流只把报告、日志和安装包复制到工作区的独立目录，构建或测试失败时也会收集已生成的结果。
+
+此配置要求平台为作业隔离设备和端口。容器内的锁只对本作业有效。
+若多个作业共享设备或端口，需挂载自定义 `runner.env`，预留资源并让所有作业使用同一把宿主机锁。
+
+### PR auto 的宿主机配置
+
+维护者需预先配置 runner 服务账号下的 `~/deepep-ci/runner.env`。
 
 在 runner 服务使用的 Python 环境准备：
 
@@ -51,7 +81,7 @@ export SHMEM_ROOT="$HOME/deepep-ci/shmem-sdk"
 
 # 示例使用 runner 账号管理的 deepep-ci Conda 环境。
 export DEEPEP_CI_PYTHON="$HOME/deepep-ci/conda/envs/deepep-ci/bin/python"
-# 配置 EP 规模。quick/full 的 EP2 作业从 Runner 可见的所有卡中自动选择。
+# auto 使用指定的物理卡。这里的两张卡组成 EP2。
 export DEEPEP_CI_DEVICES=0,1
 export DEEPEP_CI_MASTER_PORT=19090
 export DEEPEP_CI_SHMEM_PORT=19091
@@ -62,14 +92,16 @@ export DEEPEP_CI_LOCK="$HOME/deepep-ci/machine.lock"
 ```
 
 机器锁覆盖 SHMEM 构建、SDK 更新和后续设备验证。设备数从 `DEEPEP_CI_DEVICES` 推导，支持 EP2/4/8。
-quick 和 full 的 EP2 作业在打包检查完成后，通过 `npu-smi` 扫描 Runner 可见的所有 NPU。
+PR 的 `auto` 和容器内的 `quick`、`full` 均使用配置指定的卡，包括 EP2。
+仅在宿主机直接运行 `ci/run_a5.sh` 的 `quick` 或 `full` 且规模为 EP2 时，
+脚本在打包检查完成后通过 `npu-smi` 扫描 Runner 可见的所有 NPU。
 只选处于同一 CPU Affinity 且状态为 `OK` 或 `WARNING` 的卡。优先选两张空闲卡，卡对中 `OK` 的卡越多越优先。
 如果允许使用忙卡也凑不出符合条件的卡对，作业在选卡阶段立即失败。
 如果有卡对但还不能凑齐两张空闲卡，最多等待 5 分钟，每 15 秒重新查询。超时会告警提示可能有并行任务占卡，
 按 `OK` 卡数、空闲卡数、温度的顺序选择卡对继续。
 同一次作业的设备测试共用选中的卡对，报告记录实际设备 ID 和 EP 规模。
 每个设备用例失败后最多重试 3 次。每次尝试分别写日志，报告只使用该次尝试生成的结果。重试用尽后作业在该用例失败并退出。
-EP4/8 和自动机型检查（auto）使用固定卡列表。端口也需预留给 CI，文件锁只约束遵守该锁的进程。
+端口也需预留给 CI，文件锁只约束遵守该锁的进程。
 同一 required context 允许这三种规模，必须由管理员维护固定覆盖策略；若要求 EP8，固定预留八卡并保护此配置。
 
 自托管 runner 会以服务账号执行待检 PR 代码，该账号也能修改家目录里的配置。
@@ -99,7 +131,8 @@ workflow 合入默认分支后，具有仓库写权限的协作者可在 PR 评�
 
 具有仓库 Write 或更高权限的协作者可以在 **Actions → DeepEP Nightly CI → Run workflow** 选择默认分支 `main`，
 `ci_mode` 选 `quick` 或 `full`。这是无需 PR 的手动工作流。
-作业检出触发时的默认分支提交，使用与 PR 的 `quick`、`full` 相同的 runner 标签，运行环境、打包、Dispatch、Combine 和 MegaMoE 检查。
+作业检出触发时的默认分支提交，与 PR 的 quick/full 共用 `linux-amd64-a5-4` 和上述容器配置，
+执行环境、打包、Dispatch、Combine 和 MegaMoE 检查。
 结果见 Actions Summary 和归档产物。
 
 ### quick 和 full
@@ -140,7 +173,7 @@ auto 使用独立的 `DeepEP / Auto HT`、`DeepEP / Auto / Environment and Packa
 
 默认分支上的 PR 就绪、新建、更新、重开或修改时，元数据 workflow 为当前 head SHA 补写缺少的 pending 状态。
 它使用默认分支的状态脚本。prepare 复核请求者的权限并固定 head/base/CI SHA，设备 job 检出精确 head 并验证它包含该 base。
-同一 PR 的 quick 和 full 共用一个并发组，auto 使用单独的并发组。本机设备任务通过共享机器锁串行占用资源。
+同一 PR 的 quick 和 full 共用一个并发组，auto 使用单独的并发组。共享宿主机资源的任务通过共享机器锁串行执行。
 
 | PR 检查名 | 内容 |
 | --- | --- |

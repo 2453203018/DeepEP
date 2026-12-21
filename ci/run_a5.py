@@ -29,6 +29,22 @@ def configuration(env):
     return len(devices), ports
 
 
+def runtime_device_ids(devices, *, assigned=None):
+    if assigned is None:
+        return ",".join(map(str, devices))
+
+    # The A5 runner lists physical cards in container logical ID order.
+    if not re.fullmatch(r"[0-9]+(,[0-9]+)*", assigned):
+        raise ValueError("ASCEND_VISIBLE_DEVICES must list physical device IDs")
+    physical = tuple(map(int, assigned.split(",")))
+    logical = {device: index for index, device in enumerate(physical)}
+    if len(logical) != len(physical):
+        raise ValueError("ASCEND_VISIBLE_DEVICES contains duplicate device IDs")
+    if any(device not in logical for device in devices):
+        raise ValueError(f"DEEPEP_CI_DEVICES {devices} must be a subset of ASCEND_VISIBLE_DEVICES {physical}")
+    return ",".join(str(logical[device]) for device in devices)
+
+
 def select_device_pair(*, wait_seconds=300):
     topology = subprocess.check_output(["npu-smi", "info", "-t", "topo"], text=True, timeout=15)
     affinity = {
@@ -384,7 +400,9 @@ def main():
         world, (master_port, shmem_port) = configuration(env)
         report["world"] = world
         mode = env["CI_MODE"]
-        env["ASCEND_RT_VISIBLE_DEVICES"] = env["DEEPEP_CI_DEVICES"]
+        devices = tuple(map(int, env["DEEPEP_CI_DEVICES"].split(",")))
+        assigned = env.get("DEEPEP_CI_ASSIGNED_DEVICES")
+        env["ASCEND_RT_VISIBLE_DEVICES"] = runtime_device_ids(devices, assigned=assigned)
         env["DEEPEP_SHMEM_ENDPOINT"] = f"tcp://127.0.0.1:{shmem_port}"
 
         def check_environment():
@@ -441,19 +459,17 @@ def main():
         stage("package", check_package)
 
         # The runner holds the machine lock through selection and all device tests.
-        if world == 2 and mode != "auto":
+        if world == 2 and mode != "auto" and assigned is None:
             try:
                 devices = select_device_pair()
+                env["ASCEND_RT_VISIBLE_DEVICES"] = runtime_device_ids(devices)
             except CIInterrupted:
                 raise
             except (RuntimeError, subprocess.SubprocessError):
                 report["device_selection_failed"] = True
                 raise
-        else:
-            devices = tuple(map(int, env["DEEPEP_CI_DEVICES"].split(",")))
         report["devices"] = list(devices)
-        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, devices))
-        print(f"Using NPU devices {env['ASCEND_RT_VISIBLE_DEVICES']}", flush=True)
+        print(f"Using NPU devices {devices}, ASCEND_RT_VISIBLE_DEVICES={env['ASCEND_RT_VISIBLE_DEVICES']}", flush=True)
 
         python = package / "venv/bin/python"
         if mode == "auto":

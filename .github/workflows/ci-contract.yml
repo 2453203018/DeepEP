@@ -29,3 +29,4 @@ jobs:
       - run: python -m unittest discover -s ci/tests -p 'test_*.py' -v
       - run: node --test ci/tests/test_github.cjs
       - run: bash -n ci/run_a5.sh
+      - run: bash -n ci/run_a5_container.sh
