@@ -3,6 +3,7 @@ from itertools import product
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -12,6 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 runner = runpy.run_path(str(ROOT / "ci/run_a5.py"))
 NPU_RUNNER_LABELS = ["self-hosted", "linux", "ascend950", "deepep-ci"]
+MESH_PCIE_RUNNER = "linux-amd64-a5-4"
+MESH_PCIE_IMAGE = "swr.cn-south-1.myhuaweicloud.com/ascendhub/torch-npu:2.12.0.post3-cann9.2.0-950-ubuntu22.04-py3.12"
 
 
 class GateTests(unittest.TestCase):
@@ -121,6 +124,55 @@ class GateTests(unittest.TestCase):
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 runner["configuration"](good | {key: value})
+
+    def test_container_runtime_uses_logical_ids_for_assigned_cards(self):
+        ids = runner["runtime_device_ids"]
+        self.assertEqual(ids((4, 5, 6, 7), assigned="4,5,6,7"), "0,1,2,3")
+        self.assertEqual(ids((2, 6), assigned="2,6"), "0,1")
+        self.assertEqual(ids((6, 7), assigned="4,5,6,7"), "2,3")
+        self.assertEqual(ids((7, 5), assigned="4,5,6,7"), "3,1")
+        self.assertEqual(ids((2, 6)), "2,6")
+
+    def test_container_rejects_invalid_allocations_and_unassigned_cards(self):
+        ids = runner["runtime_device_ids"]
+        for assigned in ("", "all", "4,,6", "4,5,05,6"):
+            with self.subTest(assigned=assigned), self.assertRaisesRegex(ValueError, "ASCEND_VISIBLE_DEVICES"):
+                ids((4, 6), assigned=assigned)
+        with self.assertRaisesRegex(ValueError, "must be a subset"):
+            ids((4, 8), assigned="4,5,6,7")
+
+    def test_container_wrapper_preserves_allocation_with_custom_runner_env(self):
+        with tempfile.TemporaryDirectory() as location:
+            root = Path(location)
+            config = root / "deepep-ci/runner.env"
+            config.parent.mkdir()
+            config.write_text("DEEPEP_CI_DEVICES=6,7\n")
+            (root / "source").mkdir()
+            launcher = root / "trusted-ci/ci/run_a5.sh"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(
+                'source "$HOME/deepep-ci/runner.env"\necho "$DEEPEP_CI_ASSIGNED_DEVICES $DEEPEP_CI_DEVICES"\n'
+            )
+            output = subprocess.check_output(
+                [
+                    "bash",
+                    "-c",
+                    'mktemp() { mkdir "$HOME/work" && echo "$HOME/work"; }; source "$1"',
+                    "test",
+                    ROOT / "ci/run_a5_container.sh",
+                ],
+                cwd=root,
+                env=dict(
+                    HOME=location,
+                    GITHUB_WORKSPACE=location,
+                    GITHUB_RUN_ID="1",
+                    GITHUB_RUN_ATTEMPT="1",
+                    ASCEND_VISIBLE_DEVICES="4,5,6,7",
+                ),
+                text=True,
+            )
+            self.assertEqual(output.strip(), "4,5,6,7 6,7")
+            self.assertEqual(config.read_text(), "DEEPEP_CI_DEVICES=6,7\n")
 
     def test_discovers_idle_healthy_pair_across_all_runner_devices(self):
         topology = """\
@@ -376,12 +428,19 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(inputs["pr_number"]["required"], "true")
         self.assertIn("inputs.ci_mode == 'auto'", workflow["concurrency"]["group"])
         jobs = workflow["jobs"]
-        default_labels = json.dumps(NPU_RUNNER_LABELS, separators=(",", ":"))
+        default_labels = json.dumps([MESH_PCIE_RUNNER])
         auto_labels = json.dumps([*NPU_RUNNER_LABELS, "deepep-auto-ht"], separators=(",", ":"))
         self.assertEqual(
             jobs["a5"]["runs-on"],
             f"${{{{ fromJSON(inputs.ci_mode == 'auto' && '{auto_labels}' || '{default_labels}') }}}}",
         )
+        self.assertEqual(jobs["a5"]["container"], f"${{{{ inputs.ci_mode != 'auto' && '{MESH_PCIE_IMAGE}' || '' }}}}")
+        build = jobs["a5"]["steps"][2]
+        self.assertEqual(build["shell"], "bash")
+        self.assertIn('if [[ "$CI_MODE" == auto ]]', build["run"])
+        self.assertIn("exec bash trusted-ci/ci/run_a5.sh", build["run"])
+        self.assertIn("bash trusted-ci/ci/run_a5_container.sh", build["run"])
+        self.assertIn("/auto/**/*.json", jobs["a5"]["steps"][3]["with"]["path"])
         self.assertEqual(jobs["a5"]["permissions"], {"contents": "read"})
         self.assertIn("always()", jobs["finalize"]["if"])
         self.assertEqual(jobs["finalize"]["runs-on"], "ubuntu-24.04")
@@ -422,7 +481,9 @@ NPU7 SYS  SYS  SYS  SYS  PHB  PHB  PHB  X    64-127,192-255
         self.assertEqual(daily["permissions"], {"contents": "read"})
         jobs = daily["jobs"]
         self.assertEqual(jobs["mesh-pcie"]["needs"], "prepare")
-        self.assertEqual(jobs["mesh-pcie"]["runs-on"], NPU_RUNNER_LABELS)
+        self.assertEqual(jobs["mesh-pcie"]["runs-on"], MESH_PCIE_RUNNER)
+        self.assertEqual(jobs["mesh-pcie"]["container"], {"image": MESH_PCIE_IMAGE})
+        self.assertEqual(jobs["mesh-pcie"]["steps"][2]["run"], "bash trusted-ci/ci/run_a5_container.sh")
         self.assertEqual(jobs["summarize"]["permissions"], {"contents": "read", "actions": "read"})
         for job in jobs.values():
             for step in job["steps"]:
