@@ -451,9 +451,9 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
 {
     const half kOne = static_cast<half>(1.0F);
     const half kLimit = static_cast<half>(7.0F);
-    const half kNegLimit = static_cast<half>(-7.0F);
+    const half kNegLimitG = static_cast<half>(-6.15F);  // -6.15 * -1.702 = 10.467 -> exp <= 35136 < FP16 max!
+    const half kNegLimitU = static_cast<half>(-7.0F);
     const half kNegAlpha = static_cast<half>(-1.702F);
-    const half kExpMax = static_cast<half>(10.5F);
     const uint16_t rowLoops = static_cast<uint16_t>(rows);
     int64_t halfStep = 128;
     int64_t scStep = kScaleElemsPerDataLoop;  // 8
@@ -486,19 +486,15 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                 AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
                 AscendC::Reg::Mins(g0b, g0b, kLimit, fullMask);
                 AscendC::Reg::Mins(g1b, g1b, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0a, g0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1a, g1a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g0b, g0b, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1b, g1b, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g0b, g0b, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1b, g1b, kNegLimitG, fullMask);
 
                 AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e0b, g0b, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1b, g1b, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(e0a, e0a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1a, e1a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e0b, e0b, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1b, e1b, kExpMax, fullMask);
 
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
@@ -510,10 +506,10 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
                 AscendC::Reg::Mins(u0b, u0b, kLimit, fullMask);
                 AscendC::Reg::Mins(u1b, u1b, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0a, u0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1a, u1a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u0b, u0b, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1b, u1b, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u0b, u0b, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1b, u1b, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
                 AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
                 AscendC::Reg::Adds(u0b, u0b, kOne, fullMask);
@@ -573,18 +569,16 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                                        AscendC::Reg::LoadDist::DIST_DINTLV_B16>(u0a, u1a, upSrc, sStep);
                 AscendC::Reg::Mins(g0a, g0a, kLimit, fullMask);
                 AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0a, g0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1a, g1a, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
                 AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(e0a, e0a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1a, e1a, kExpMax, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
                 AscendC::Reg::Mins(u0a, u0a, kLimit, fullMask);
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0a, u0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1a, u1a, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
                 AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
                 AscendC::Reg::Mul(g0a, g0a, u0a, fullMask);
@@ -637,21 +631,19 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
 
                 AscendC::Reg::Mins(g0, g0, kLimit, fullMask);
                 AscendC::Reg::Mins(g1, g1, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0, g0, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1, g1, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0, g0, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1, g1, kNegLimitG, fullMask);
 
                 AscendC::Reg::Muls(e0, g0, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1, g1, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(e0, e0, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1, e1, kExpMax, fullMask);
 
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0, e0, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1, e1, fullMask);
 
                 AscendC::Reg::Mins(u0, u0, kLimit, fullMask);
                 AscendC::Reg::Mins(u1, u1, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0, u0, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1, u1, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0, u0, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1, u1, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0, u0, kOne, fullMask);
                 AscendC::Reg::Adds(u1, u1, kOne, fullMask);
                 AscendC::Reg::Mul(g0, g0, u0, fullMask);
@@ -691,9 +683,9 @@ __aicore__ inline void RunSwiGlu7Fp16ToBf16Tile(__ubuf__ half* gateSrc, __ubuf__
 {
     const half kOne = static_cast<half>(1.0F);
     const half kLimit = static_cast<half>(7.0F);
-    const half kNegLimit = static_cast<half>(-7.0F);
+    const half kNegLimitG = static_cast<half>(-6.15F);  // -6.15 * -1.702 = 10.467 -> exp <= 35136 < FP16 max!
+    const half kNegLimitU = static_cast<half>(-7.0F);
     const half kNegAlpha = static_cast<half>(-1.702F);
-    const half kExpMax = static_cast<half>(10.5F);
     const uint16_t rowLoops = static_cast<uint16_t>(rows);
     const uint16_t vecLoops = static_cast<uint16_t>((cols + kVecLenFp16 - 1U) / kVecLenFp16);
     __VEC_SCOPE__
@@ -709,12 +701,11 @@ __aicore__ inline void RunSwiGlu7Fp16ToBf16Tile(__ubuf__ half* gateSrc, __ubuf__
                 AscendC::Reg::DataCopy<half>(g, gateSrc, inOff);
                 AscendC::Reg::DataCopy<half>(u, upSrc, inOff);
                 AscendC::Reg::Mins(g, g, kLimit, m);
-                AscendC::Reg::Maxs(g, g, kNegLimit, m);
+                AscendC::Reg::Maxs(g, g, kNegLimitG, m);
                 AscendC::Reg::Muls(e, g, kNegAlpha, m);
-                AscendC::Reg::Mins(e, e, kExpMax, m);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e, e, m);
                 AscendC::Reg::Mins(u, u, kLimit, m);
-                AscendC::Reg::Maxs(u, u, kNegLimit, m);
+                AscendC::Reg::Maxs(u, u, kNegLimitU, m);
                 AscendC::Reg::Adds(u, u, kOne, m);
                 AscendC::Reg::Mul(g, g, u, m);
                 AscendC::Reg::Adds(e, e, kOne, m);
@@ -737,9 +728,9 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
 {
     const half kOne = static_cast<half>(1.0F);
     const half kLimit = static_cast<half>(7.0F);
-    const half kNegLimit = static_cast<half>(-7.0F);
+    const half kNegLimitG = static_cast<half>(-6.15F);  // -6.15 * -1.702 = 10.467 -> exp <= 35136 < FP16 max!
+    const half kNegLimitU = static_cast<half>(-7.0F);
     const half kNegAlpha = static_cast<half>(-1.702F);
-    const half kExpMax = static_cast<half>(10.5F);
     const uint16_t rowLoops = static_cast<uint16_t>(rows);
     int64_t halfStep = 128;
     int64_t scStep = kScaleElemsPerDataLoop;  // 8
@@ -778,19 +769,15 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
                 AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
                 AscendC::Reg::Mins(g0b, g0b, kLimit, fullMask);
                 AscendC::Reg::Mins(g1b, g1b, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0a, g0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1a, g1a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g0b, g0b, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1b, g1b, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g0b, g0b, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1b, g1b, kNegLimitG, fullMask);
 
                 AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e0b, g0b, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1b, g1b, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(e0a, e0a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1a, e1a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e0b, e0b, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1b, e1b, kExpMax, fullMask);
 
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
@@ -806,10 +793,10 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
                 AscendC::Reg::Mins(u0b, u0b, kLimit, fullMask);
                 AscendC::Reg::Mins(u1b, u1b, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0a, u0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1a, u1a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u0b, u0b, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1b, u1b, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u0b, u0b, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1b, u1b, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
                 AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
                 AscendC::Reg::Adds(u0b, u0b, kOne, fullMask);
@@ -872,20 +859,18 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
                 AscendC::Reg::Cast<half, bfloat16_t, kCastBf16ToFp16>(g1a, gIn1a, fullMask);
                 AscendC::Reg::Mins(g0a, g0a, kLimit, fullMask);
                 AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0a, g0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1a, g1a, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
                 AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(e0a, e0a, kExpMax, fullMask);
-                AscendC::Reg::Mins(e1a, e1a, kExpMax, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
                 AscendC::Reg::Cast<half, bfloat16_t, kCastBf16ToFp16>(u0a, uIn0a, fullMask);
                 AscendC::Reg::Cast<half, bfloat16_t, kCastBf16ToFp16>(u1a, uIn1a, fullMask);
                 AscendC::Reg::Mins(u0a, u0a, kLimit, fullMask);
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0a, u0a, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1a, u1a, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
                 AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
                 AscendC::Reg::Mul(g0a, g0a, u0a, fullMask);
@@ -942,21 +927,19 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
 
                 AscendC::Reg::Mins(g0, g0, kLimit, fullMask);
                 AscendC::Reg::Mins(g1, g1, kLimit, fullMask);
-                AscendC::Reg::Maxs(g0, g0, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(g1, g1, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(g0, g0, kNegLimitG, fullMask);
+                AscendC::Reg::Maxs(g1, g1, kNegLimitG, fullMask);
 
                 AscendC::Reg::Muls(n0, g0, kNegAlpha, fullMask);
                 AscendC::Reg::Muls(n1, g1, kNegAlpha, fullMask);
-                AscendC::Reg::Mins(n0, n0, kExpMax, fullMask);
-                AscendC::Reg::Mins(n1, n1, kExpMax, fullMask);
 
                 AscendC::Reg::Exp<half, &kFastExpMode>(e0, n0, fullMask);
                 AscendC::Reg::Exp<half, &kFastExpMode>(e1, n1, fullMask);
 
                 AscendC::Reg::Mins(u0, u0, kLimit, fullMask);
                 AscendC::Reg::Mins(u1, u1, kLimit, fullMask);
-                AscendC::Reg::Maxs(u0, u0, kNegLimit, fullMask);
-                AscendC::Reg::Maxs(u1, u1, kNegLimit, fullMask);
+                AscendC::Reg::Maxs(u0, u0, kNegLimitU, fullMask);
+                AscendC::Reg::Maxs(u1, u1, kNegLimitU, fullMask);
                 AscendC::Reg::Adds(u0, u0, kOne, fullMask);
                 AscendC::Reg::Adds(u1, u1, kOne, fullMask);
 
@@ -986,6 +969,60 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
         AscendC::Reg::DataCopyUnAlignPost(maxExpDst, unalignReg, 0);
     }
 }
+
+// Fused 6-row weighted BF16 -> FP32 accumulate -> BF16 cast in ONE __VEC_SCOPE__:
+//   dst = bf16(w0*s0 + w1*s1 + w2*s2 + w3*s3 + w4*s4 + w5*s5)
+//   ZERO intermediate FP32 accUb traffic and ZERO PipeBarrier<PIPE_V>() per token!
+__aicore__ inline void ReduceWeighted6Bf16ToBf16(__ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* base, uint32_t cols,
+                                                 float w0, float w1, float w2, float w3, float w4, float w5)
+{
+    const uint16_t vecLoops = static_cast<uint16_t>(cols / kVecLenFp32);
+    int64_t step = static_cast<int64_t>(kVecLenFp32);
+    __ubuf__ bfloat16_t* s0 = base;
+    __ubuf__ bfloat16_t* s1 = base + cols;
+    __ubuf__ bfloat16_t* s2 = base + 2U * cols;
+    __ubuf__ bfloat16_t* s3 = base + 3U * cols;
+    __ubuf__ bfloat16_t* s4 = base + 4U * cols;
+    __ubuf__ bfloat16_t* s5 = base + 5U * cols;
+    __VEC_SCOPE__
+    {
+        AscendC::Reg::RegTensor<bfloat16_t> in0, in1, in2, outReg;
+        AscendC::Reg::RegTensor<float> x0, x1, x2, accReg;
+        AscendC::Reg::MaskReg fullMask = AscendC::Reg::CreateMask<float, AscendC::Reg::MaskPattern::ALL>();
+        for (uint16_t i = 0; i < vecLoops; ++i) {
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in0, s0, step);
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in1, s1, step);
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in2, s2, step);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x0, in0, fullMask);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x1, in1, fullMask);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x2, in2, fullMask);
+            AscendC::Reg::Muls(accReg, x0, w0, fullMask);
+            AscendC::Reg::Axpy(accReg, x1, w1, fullMask);
+            AscendC::Reg::Axpy(accReg, x2, w2, fullMask);
+
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in0, s3, step);
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in1, s4, step);
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_UNPACK_B16>(in2, s5, step);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x0, in0, fullMask);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x1, in1, fullMask);
+            AscendC::Reg::Cast<float, bfloat16_t, kCastBf16ToFp32Unpack>(x2, in2, fullMask);
+            AscendC::Reg::Axpy(accReg, x0, w3, fullMask);
+            AscendC::Reg::Axpy(accReg, x1, w4, fullMask);
+            AscendC::Reg::Axpy(accReg, x2, w5, fullMask);
+
+            AscendC::Reg::Cast<bfloat16_t, float, kCastFp32ToBf16Pack>(outReg, accReg, fullMask);
+            AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK_B32>(dst, outReg, step, fullMask);
+        }
+    }
+}
+
 //   acc += w0*s0 + w1*s1 + w2*s2 + w3*s3 (loads acc once, accumulates 4 rows in registers, stores acc once)
 __aicore__ inline void AccumWeighted4Bf16Rows(__ubuf__ float* acc, __ubuf__ bfloat16_t* s0, __ubuf__ bfloat16_t* s1,
                                               __ubuf__ bfloat16_t* s2, __ubuf__ bfloat16_t* s3, float w0, float w1,

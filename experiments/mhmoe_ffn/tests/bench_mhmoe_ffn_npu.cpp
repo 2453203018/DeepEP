@@ -67,7 +67,7 @@ struct NpuRunResult {
 };
 
 NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_t fftsAddr, bool verifyAccuracy,
-                          int warmupIters, int benchIters)
+                          int warmupIters, int benchIters, bool randomRouting = false)
 {
     MhMoeFfnTilingData t{};
     const char* err = nullptr;
@@ -121,13 +121,42 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
     std::mt19937 rng(12345);
     std::normal_distribution<float> dist(0.0F, 0.5F);
 
-    // Balanced routing (exact uniform distribution across E experts, distinct experts per token)
-    for (uint32_t r = 0U; r < mTotal; ++r) {
-        const uint32_t baseE = (r * k) % E;
-        const float wVal = 1.0F / static_cast<float>(k);
-        for (uint32_t s = 0U; s < k; ++s) {
-            hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>((baseE + s) % E);
-            hWts[static_cast<size_t>(r) * k + s] = wVal;
+    // Balanced routing (or random distinct top-k routing when randomRouting == true)
+    if (randomRouting) {
+        std::uniform_int_distribution<uint32_t> eDist(0U, E - 1U);
+        std::uniform_real_distribution<float> wDist(0.1F, 1.0F);
+        for (uint32_t r = 0U; r < mTotal; ++r) {
+            float wSum = 0.0F;
+            for (uint32_t s = 0U; s < k; ++s) {
+                uint32_t eid = eDist(rng);
+                bool dup = true;
+                while (dup) {
+                    dup = false;
+                    for (uint32_t prev = 0U; prev < s; ++prev) {
+                        if (hIds[static_cast<size_t>(r) * k + prev] == static_cast<int32_t>(eid)) {
+                            eid = (eid + 1U) % E;
+                            dup = true;
+                            break;
+                        }
+                    }
+                }
+                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>(eid);
+                const float wv = wDist(rng);
+                hWts[static_cast<size_t>(r) * k + s] = wv;
+                wSum += wv;
+            }
+            for (uint32_t s = 0U; s < k; ++s) {
+                hWts[static_cast<size_t>(r) * k + s] /= wSum;
+            }
+        }
+    } else {
+        for (uint32_t r = 0U; r < mTotal; ++r) {
+            const uint32_t baseE = (r * k) % E;
+            const float wVal = 1.0F / static_cast<float>(k);
+            for (uint32_t s = 0U; s < k; ++s) {
+                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>((baseE + s) % E);
+                hWts[static_cast<size_t>(r) * k + s] = wVal;
+            }
         }
     }
 
@@ -312,7 +341,7 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
     // Read hardware cycle breakdown from offSyncFlags
     if (!verifyAccuracy) {
         std::vector<uint64_t> prof(800, 0ULL);
-        const size_t copyBytes = (cfg.uRows == 100U) ? (prof.size() * sizeof(uint64_t)) : (32U * sizeof(uint64_t));
+        const size_t copyBytes = (cfg.uRows == 100U) ? (prof.size() * sizeof(uint64_t)) : (56U * sizeof(uint64_t));
         ACL_CHECK(aclrtMemcpy(prof.data(), copyBytes, static_cast<uint8_t*>(dBufs.workspace) + t.offSyncFlags,
                               copyBytes, ACL_MEMCPY_DEVICE_TO_HOST));
         const double totCyc = (prof[16] > prof[0]) ? static_cast<double>(prof[16] - prof[0]) : 1.0;
@@ -329,10 +358,23 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
                   << "    Stage2 RoutedActQ(V):  " << toMs(prof[3], prof[4]) << " ms | RoutedFFN(C):  "
                   << toMs(prof[11], prof[12]) << " ms | Wall: " << toMs(prof[3], prof[5]) << " ms\n";
         if (separateSharedY) {
+            const uint64_t shG2Start = (prof[48] > 0ULL) ? prof[48] : ((prof[30] > 0ULL) ? prof[30] : prof[25]);
+            const uint64_t shG2End = (prof[49] > 0ULL) ? prof[49] : ((prof[31] > 0ULL) ? prof[31] : prof[26]);
             std::cout << "    Stage3 Unpermute(V):   " << toMs(prof[5], prof[6])
-                      << " ms (unp100=" << toMs(prof[20], prof[21])
-                      << ") | SharedGMM2(C): " << toMs(prof[25], prof[26])
-                      << " ms | Wall: " << toMs(prof[5], prof[7]) << " ms\n";
+                      << " ms (remUnp=" << toMs(prof[20], prof[21])
+                      << ", earlyUnp=" << prof[28] << "/" << prof[29] << " toks) | SharedGMM2(C): "
+                      << toMs(shG2Start, shG2End) << " ms | Wall: " << toMs(prof[5], prof[7]) << " ms\n"
+                      << "    [BARRIER-FREE TIMELINE (AIV0 / AIC0 from t=0)]\n"
+                      << "      AIV0: InitRout=" << toMs(prof[1], prof[2])
+                      << " ms, ShActTail=" << toMs(prof[2], prof[3])
+                      << " ms, RoutedActQ+EarlyUnp=" << toMs(prof[3], prof[4])
+                      << " ms, WaitRouted=" << toMs(prof[4], prof[5])
+                      << " ms, RemUnp=" << toMs(prof[5], prof[6]) << " ms\n"
+                      << "      AIC0: ShGMM1=" << toMs(prof[9], prof[10])
+                      << " ms, WaitInit=" << toMs(prof[10], prof[11])
+                      << " ms, RoutedFFN=" << toMs(prof[11], prof[12])
+                      << " ms, WaitShAct=" << toMs(prof[13], shG2Start)
+                      << " ms, ShGMM2=" << toMs(shG2Start, shG2End) << " ms\n";
         } else {
             std::cout << "    Stage3+4 Unp+AddSh(V): " << toMs(prof[5], prof[6])
                       << " ms (unp36=" << toMs(prof[20], prof[21]) << ", waitGmm2=" << toMs(prof[21], prof[22])
@@ -442,16 +484,33 @@ int main(int argc, char** argv)
     bool diagRoofline = false;
     bool runProfile = false;
     bool runStageProf = false;
+    bool runSeq32k = false;
+    bool runHp4Only = false;
+    bool randomBench = false;
+    bool accOnly = false;
     uint32_t stageProfTokens = 98304U;
+    uint32_t stageProfSharedTokens = 8192U;
     bool skipAcc = false;
     if (argc > 1) deviceId = std::atoi(argv[1]);
     for (int a = 2; a < argc; ++a) {
         if (std::string(argv[a]) == "--diag") diagRoofline = true;
         else if (std::string(argv[a]) == "--profile") runProfile = true;
+        else if (std::string(argv[a]) == "--seq32k") runSeq32k = true;
+        else if (std::string(argv[a]) == "--hp4") runHp4Only = true;
+        else if (std::string(argv[a]) == "--random-routing") randomBench = true;
+        else if (std::string(argv[a]) == "--acc-only") accOnly = true;
         else if (std::string(argv[a]) == "--stage-prof") runStageProf = true;
         else if (std::string(argv[a]) == "--stage-prof-hp4") {
             runStageProf = true;
             stageProfTokens = 32768U;
+        } else if (std::string(argv[a]) == "--stage-prof-32k-hp4") {
+            runStageProf = true;
+            stageProfTokens = 131072U;
+            stageProfSharedTokens = 32768U;
+        } else if (std::string(argv[a]) == "--stage-prof-32k-hp12") {
+            runStageProf = true;
+            stageProfTokens = 393216U;
+            stageProfSharedTokens = 32768U;
         }
         else if (std::string(argv[a]) == "--skip-acc") skipAcc = true;
     }
@@ -481,7 +540,7 @@ int main(int argc, char** argv)
             cfg.activation = ActivationType::SWIGLU7;
             cfg.numSharedExperts = 2U;
             cfg.sharedInterDim = 1280U;
-            cfg.sharedNumTokens = 8192U;
+            cfg.sharedNumTokens = stageProfSharedTokens;
             cfg.sharedHiddenDim = 3072U;
             cfg.tileM = 256U;
             cfg.tileN = 256U;
@@ -497,25 +556,93 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    if (runHp4Only) {
+        for (uint32_t seq : {32768U, 8192U}) {
+            MhMoeFfnConfig cfg;
+            cfg.numTokens = seq * 4U;
+            cfg.headsLocal = 1U;
+            cfg.headDim = 256U;
+            cfg.numRoutedExperts = 256U;
+            cfg.topK = 6U;
+            cfg.expertInterDim = 1280U;
+            cfg.activation = ActivationType::SWIGLU7;
+            cfg.numSharedExperts = 2U;
+            cfg.sharedInterDim = 1280U;
+            cfg.sharedNumTokens = seq;
+            cfg.sharedHiddenDim = 3072U;
+            cfg.tileM = 256U;
+            cfg.tileN = 256U;
+            cfg.blockDim = aiCoreCnt;
+            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 10, randomBench);
+            PrintBenchSummary(
+                (seq == 32768U)
+                    ? (randomBench ? "MAGI-2-preview (seq=32K, hp=4, RANDOM): Routed [128K, 256] + Shared [2, 32K, 3072]"
+                                   : "MAGI-2-preview (seq=32K, hp=4): Routed [128K, 256] + Shared [2, 32K, 3072] (S=2, SwiGLU7)")
+                    : (randomBench ? "MAGI-2-preview (seq=8K, hp=4, RANDOM): Routed [32K, 256] + Shared [2, 8K, 3072]"
+                                   : "MAGI-2-preview (seq=8K, hp=4): Routed [32K, 256] + Shared [2, 8K, 3072] (S=2, SwiGLU7)"),
+                cfg, r);
+        }
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    }
+
+    if (runSeq32k) {
+        for (uint32_t hp : {4U, 12U}) {
+            MhMoeFfnConfig cfg;
+            cfg.numTokens = 32768U * hp;
+            cfg.headsLocal = 1U;
+            cfg.headDim = 256U;
+            cfg.numRoutedExperts = 256U;
+            cfg.topK = 6U;
+            cfg.expertInterDim = 1280U;
+            cfg.activation = ActivationType::SWIGLU7;
+            cfg.numSharedExperts = 2U;
+            cfg.sharedInterDim = 1280U;
+            cfg.sharedNumTokens = 32768U;
+            cfg.sharedHiddenDim = 3072U;
+            cfg.tileM = 256U;
+            cfg.tileN = 256U;
+            cfg.blockDim = aiCoreCnt;
+            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 10);
+            PrintBenchSummary(
+                (hp == 4U)
+                    ? "MAGI-2-preview (seq=32K, hp=4): Routed [128K, 256] + Shared [2, 32K, 3072] (S=2, SwiGLU7)"
+                    : "MAGI-2-preview (seq=32K, hp=12): Routed [384K, 256] + Shared [2, 32K, 3072] (S=2, SwiGLU7)",
+                cfg, r);
+        }
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    }
+
     if (runProfile) {
-        MhMoeFfnConfig cfg;
-        cfg.numTokens = 98304U;
-        cfg.headsLocal = 1U;
-        cfg.headDim = 256U;
-        cfg.numRoutedExperts = 256U;
-        cfg.topK = 6U;
-        cfg.expertInterDim = 1280U;
-        cfg.activation = ActivationType::SWIGLU7;
-        cfg.numSharedExperts = 2U;
-        cfg.sharedInterDim = 1280U;
-        cfg.sharedNumTokens = 8192U;
-        cfg.sharedHiddenDim = 3072U;
-        cfg.tileM = 256U;
-        cfg.tileN = 256U;
-        cfg.uRows = 100U;
-        cfg.blockDim = aiCoreCnt;
-        const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 10);
-        PrintBenchSummary("[PROFILE MAGI-2-preview] Routed 96Kx256 + Shared 8Kx3072 (S=2, SwiGLU7)", cfg, r);
+        for (uint32_t mode : {100U, 105U, 106U, 107U}) {
+            MhMoeFfnConfig cfg;
+            cfg.numTokens = 131072U;
+            cfg.headsLocal = 1U;
+            cfg.headDim = 256U;
+            cfg.numRoutedExperts = 256U;
+            cfg.topK = 6U;
+            cfg.expertInterDim = 1280U;
+            cfg.activation = ActivationType::SWIGLU7;
+            cfg.numSharedExperts = 2U;
+            cfg.sharedInterDim = 1280U;
+            cfg.sharedNumTokens = 32768U;
+            cfg.sharedHiddenDim = 3072U;
+            cfg.tileM = 256U;
+            cfg.tileN = 256U;
+            cfg.uRows = mode;
+            cfg.blockDim = aiCoreCnt;
+            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 5);
+            const char* lbl = (mode == 100U) ? "[PROFILE 32K hp=4 FULL]"
+                                             : (mode == 105U ? "[PROFILE 32K hp=4 EarlyUnp-OFF]"
+                                                             : (mode == 106U ? "[PROFILE 32K hp=4 Stage2 CUBE-ONLY]"
+                                                                             : "[PROFILE 32K hp=4 Stage2 VEC-ONLY]"));
+            PrintBenchSummary(lbl, cfg, r);
+        }
         ACL_CHECK(aclrtDestroyStream(stream));
         ACL_CHECK(aclrtResetDevice(deviceId));
         ACL_CHECK(aclFinalize());
@@ -555,6 +682,74 @@ int main(int argc, char** argv)
     // 1. Hardware Accuracy Verification (MAGI-2-preview: Routed D=256 k=6 I=1280 + Unsplit Shared H=3072 S=2 SI=1280)
     // -------------------------------------------------------------------------
     if (!skipAcc) {
+        std::cerr << "[RUN ACC 1/4] accCfg3 (1024x256, E=32 RANDOM, shM=1024 full-overlap)...\n" << std::flush;
+        MhMoeFfnConfig accCfg3;
+        accCfg3.numTokens = 1024U;
+        accCfg3.headsLocal = 1U;
+        accCfg3.headDim = 256U;
+        accCfg3.numRoutedExperts = 32U;
+        accCfg3.topK = 6U;
+        accCfg3.expertInterDim = 512U;
+        accCfg3.activation = ActivationType::SWIGLU7;
+        accCfg3.numSharedExperts = 2U;
+        accCfg3.sharedInterDim = 256U;
+        accCfg3.sharedNumTokens = 1024U;
+        accCfg3.sharedHiddenDim = 512U;
+        accCfg3.tileM = 256U;
+        accCfg3.tileN = 256U;
+        accCfg3.blockDim = 1U;
+        const auto res3 = RunCaseOnNpu(accCfg3, stream, fftsAddr, true, 1, 2, true);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[NPU ACC FULL-OVERLAP] SwiGLU7 (routed 1024x256 + shared 1024x512, S=2): routed_y cos="
+                  << res3.cosVsQuantRef << ", relL2=" << res3.relL2VsQuantRef << ", maxAbsDiff=" << res3.maxAbsDiff
+                  << ", median=" << std::setprecision(3) << res3.medianMs << " ms" << std::endl;
+
+        std::cerr << "[RUN ACC 2/4] accCfg2 (256x256, E=32 RANDOM odd-rows, shM=16)...\n" << std::flush;
+        MhMoeFfnConfig accCfg2;
+        accCfg2.numTokens = 256U;
+        accCfg2.headsLocal = 1U;
+        accCfg2.headDim = 256U;
+        accCfg2.numRoutedExperts = 32U;
+        accCfg2.topK = 6U;
+        accCfg2.expertInterDim = 1280U;
+        accCfg2.activation = ActivationType::SWIGLU7;
+        accCfg2.numSharedExperts = 2U;
+        accCfg2.sharedInterDim = 1280U;
+        accCfg2.sharedNumTokens = 16U;
+        accCfg2.sharedHiddenDim = 3072U;
+        accCfg2.tileM = 256U;
+        accCfg2.tileN = 256U;
+        accCfg2.blockDim = aiCoreCnt;
+        const auto res2 = RunCaseOnNpu(accCfg2, stream, fftsAddr, true, 1, 2, true);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[NPU ACC RANDOM E=32] SwiGLU7 (routed 256x256 + shared 16x3072, S=2): routed_y cos="
+                  << res2.cosVsQuantRef << ", relL2=" << res2.relL2VsQuantRef << ", maxAbsDiff=" << res2.maxAbsDiff
+                  << ", median=" << std::setprecision(3) << res2.medianMs << " ms" << std::endl;
+
+        std::cerr << "[RUN ACC 3/4] accCfg4 (1024x256, E=8, I=1280, shM=512, blockDim=2 FULL Wave-Pair+Interleave+SharedUB)...\n"
+                  << std::flush;
+        MhMoeFfnConfig accCfg4;
+        accCfg4.numTokens = 1024U;
+        accCfg4.headsLocal = 1U;
+        accCfg4.headDim = 256U;
+        accCfg4.numRoutedExperts = 8U;
+        accCfg4.topK = 6U;
+        accCfg4.expertInterDim = 1280U;
+        accCfg4.activation = ActivationType::SWIGLU7;
+        accCfg4.numSharedExperts = 2U;
+        accCfg4.sharedInterDim = 256U;
+        accCfg4.sharedNumTokens = 512U;
+        accCfg4.sharedHiddenDim = 512U;
+        accCfg4.tileM = 256U;
+        accCfg4.tileN = 256U;
+        accCfg4.blockDim = 2U;
+        const auto res4 = RunCaseOnNpu(accCfg4, stream, fftsAddr, true, 1, 2, true);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[NPU ACC WAVE-PAIR] SwiGLU7 (routed 1024x256 I=1280 + shared 512x512, S=2): routed_y cos="
+                  << res4.cosVsQuantRef << ", relL2=" << res4.relL2VsQuantRef << ", maxAbsDiff=" << res4.maxAbsDiff
+                  << ", median=" << std::setprecision(3) << res4.medianMs << " ms" << std::endl;
+
+        std::cerr << "[RUN ACC 4/4] accCfg (96x256, E=16, shM=8)...\n" << std::flush;
         MhMoeFfnConfig accCfg;
         accCfg.numTokens = 96U;
         accCfg.headsLocal = 1U;
@@ -570,12 +765,17 @@ int main(int argc, char** argv)
         accCfg.tileM = 256U;
         accCfg.tileN = 256U;
         accCfg.blockDim = aiCoreCnt;
-
         const auto res = RunCaseOnNpu(accCfg, stream, fftsAddr, true, 1, 3);
         std::cout << std::fixed << std::setprecision(6)
                   << "[NPU ACC] MAGI-2-preview SwiGLU7 (routed 96x256 + shared 8x3072, S=2): routed_y cos="
                   << res.cosVsQuantRef << ", relL2=" << res.relL2VsQuantRef << ", maxAbsDiff=" << res.maxAbsDiff
                   << ", median=" << std::setprecision(3) << res.medianMs << " ms" << std::endl;
+    }
+    if (accOnly) {
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
     }
     std::cout << "\n";
 

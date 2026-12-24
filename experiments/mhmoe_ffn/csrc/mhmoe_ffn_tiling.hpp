@@ -53,6 +53,11 @@ MHMOE_HD constexpr inline uint32_t CeilDivU32(uint32_t a, uint32_t b)
     return (a + b - 1U) / b;
 }
 
+MHMOE_HD constexpr inline uint32_t AlignUpU32(uint32_t a, uint32_t align)
+{
+    return CeilDivU32(a, align) * align;
+}
+
 MHMOE_HD constexpr inline uint32_t ScaleColsForDim(uint32_t dim)
 {
     return CeilDivU32(dim, kMxScalePairGroup) * 2U;
@@ -141,6 +146,28 @@ struct MhMoeFfnTilingData {
     MHMOE_HD constexpr bool UseRoutedL0CToUb() const
     {
         return (activation == static_cast<uint32_t>(ActivationType::SWIGLU7)) && (tileM <= 256U) && (tileN == 256U);
+    }
+
+    // Ascend 950 hardware L0C -> UB direct CV path for Shared GMM1 (256x256 -> UB[0..128KB)):
+    // Eliminates Shared GMM1 -> SharedActQ HBM write+read traffic (640 MB) and 320 MB workspace!
+    MHMOE_HD constexpr bool UseSharedGmm1L0CToUb() const
+    {
+        return (numSharedExperts > 0U) && UseRoutedL0CToUb() && (topK == 6U) && (headDim <= 512U) &&
+               (sharedInterDim > 0U) && ((sharedInterDim % 256U) == 0U) && (sharedM >= 32U) &&
+               (sharedM != mTotal || sharedD != headDim) && (uRows != 2U) && (uRows != 3U) && (uRows != 101U) &&
+               (uRows != 102U);
+    }
+
+    // Ascend 950 Wave-Pair L1A+L1B-resident Routed FFN pipeline (headDim == 256, L0C->UB):
+    // Pins X+XScale for 2 waves in disjoint L1 [0..68KB), reuses W1+W1Scale 2x across (w0,w1),
+    // and interleaves 4 GMM2 tiles across disjoint L1 [136..352KB)! Enabled when >=4 waves/expert
+    // (e.g. seq=32K hp=4: 12 waves/expert) or small-E unit tests; seq=8K (3 waves/expert) uses
+    // single-wave pipelined path to avoid single-wave FlushPending bubbles.
+    MHMOE_HD constexpr bool UseRoutedWavePair() const
+    {
+        return UseRoutedL0CToUb() && (headDim == 256U) && (slotB >= 2U) && (topK == 6U) &&
+               ((TotalRoutes() >= static_cast<uint64_t>(numRoutedExperts) * 1024ULL) || (numRoutedExperts <= 32U)) &&
+               (uRows != 2U) && (uRows != 3U) && (uRows != 101U) && (uRows != 102U);
     }
 };
 
@@ -250,7 +277,8 @@ inline bool BuildMhMoeFfnTiling(const MhMoeFfnConfig& cfg, MhMoeFfnTilingData& o
     // Per-AIV local counts [totalAivs, E] + per-AIV local offsets [totalAivs, E]
     const uint64_t totalAivs = static_cast<uint64_t>(out.blockDim) * 2ULL;
     out.offExpertWriteCursor = alloc(2ULL * totalAivs * static_cast<uint64_t>(out.numRoutedExperts) * sizeof(int32_t));
-    out.offPermutedRowIdx = alloc(routes * sizeof(int32_t));
+    // Used in barrier-free pipeline to store bucket-ordered topkWeights [routes] + srcRowId [mTotal]
+    out.offPermutedRowIdx = alloc((routes + static_cast<uint64_t>(out.mTotal)) * sizeof(int32_t));
     out.offInverseRowMap = alloc(routes * sizeof(int32_t));
 
     // Routed input after InitRouting: 4-bit MXFP4 packed (D/2 bytes/row) + E8M0 scale
@@ -264,9 +292,10 @@ inline bool BuildMhMoeFfnTiling(const MhMoeFfnConfig& cfg, MhMoeFfnTilingData& o
                               ? alloc(64ULL)
                               : alloc(static_cast<uint64_t>(out.slotA) * out.blockDim * out.tileM * branches *
                                       out.tileN * 2ULL);
-    // slotB: ActQ -> GMM2 MXFP4 full-row activation [slotB, blockDim, BM, I / 2] + scales
-    out.offSlotBActFp4 = alloc(static_cast<uint64_t>(out.slotB) * out.blockDim * out.tileM * (I / 2ULL));
-    out.offSlotBActScale = alloc(static_cast<uint64_t>(out.slotB) * out.blockDim * out.tileM * scaleColsI);
+    // slotB: ActQ -> GMM2 MXFP4 full-row activation [slotB*(wavePair?2:1), blockDim, BM, I / 2] + scales
+    const uint64_t effSlotBWaves = static_cast<uint64_t>(out.slotB) * (out.UseRoutedWavePair() ? 2ULL : 1ULL);
+    out.offSlotBActFp4 = alloc(effSlotBWaves * out.blockDim * out.tileM * (I / 2ULL));
+    out.offSlotBActScale = alloc(effSlotBWaves * out.blockDim * out.tileM * scaleColsI);
 
     // Routed GMM2 output: BF16 [routes, D]
     out.offRoutedOutBf16 = alloc(routes * D * 2ULL);
@@ -276,7 +305,7 @@ inline bool BuildMhMoeFfnTiling(const MhMoeFfnConfig& cfg, MhMoeFfnTilingData& o
     const uint64_t shD = out.sharedD;
     const bool separateSharedY = (S > 0U) && (shM != out.mTotal || shD != D);
     if (S > 0U) {
-        out.offSharedGmm1Out = alloc(S * shM * branches * SI * 2ULL);
+        out.offSharedGmm1Out = out.UseSharedGmm1L0CToUb() ? alloc(64ULL) : alloc(S * shM * branches * SI * 2ULL);
         out.offSharedActFp8 = alloc(S * shM * SI);
         out.offSharedActScale = alloc(S * shM * scaleColsSI);
         // When separateSharedY, SharedGMM2 writes directly to user output sharedY [S, sharedM, sharedD]

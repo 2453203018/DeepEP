@@ -56,8 +56,9 @@ struct CopyL0CToUbDualF32ToF16 {
         p0.reluEn = false;
         p0.dualDstCtl = 0;
         p0.subBlockId = false;
-        // Bit 1 (0b10): wait M->FIX; Bit 0 (0b01): release FIX->M. Keep L0C locked until AIV1 copy finishes!
-        p0.unitFlag = (m1 > 0U && unitFlag == 0b11) ? static_cast<uint8_t>(0b10) : unitFlag;
+        // Ascend 950 hardware unitFlag operates per 16x16 L0C fractal unit: p0 [0..m0) and p1 [m0..mTotal)
+        // own 100% disjoint L0C fractal rows (m0 is a multiple of 16), so BOTH pass unitFlag directly!
+        p0.unitFlag = unitFlag;
 
         AscendC::Fixpipe<ElementDst, ElementSrc, CFG_ROW_MAJOR_UB>(
             dstTensor.data()[dstOffset], srcTensor.data()[0], p0);
@@ -107,7 +108,9 @@ struct PackedMxTileCopyTlaGmOrUb
 // Computes C[M, N] (RowMajor BF16) = A[M, K] (RowMajor ElementAB) * B[K, N] (ColumnMajor ElementAB)
 // with E8M0 micro-scaling factors scaleA[M, scaleK] and scaleB[N, scaleK] (stored as ColumnMajor [scaleK, N]).
 template <typename ElementAB, uint32_t TileM = 256U, uint32_t TileN = 256U, uint32_t TileK = 256U,
-          uint32_t L0K = 128U, bool EnableUnitFlag = true, uint32_t L0CStages = 1U>
+          uint32_t L0K = 128U, bool EnableUnitFlag = true, uint32_t L0CStages = 1U,
+          bool EnableL1Resident = false, uint32_t L1AStages = 2U, uint32_t L1BStages = 2U,
+          uint32_t L0AStages = 2U, uint32_t L0BStages = 2U>
 class CatlassMxTileMatmul {
 public:
     using Arch = Catlass::Arch::Ascend950;
@@ -124,7 +127,8 @@ public:
     using TileCopy = PackedMxTileCopyTlaGmOrUb<
         Arch, ElementA, LayoutA, ElementB, LayoutB, ElementScale, SALayout, ElementScale, SBLayout, ElementC, LayoutC,
         Catlass::Gemm::Tile::CopyL0CToUBMode::SPLIT_M>;
-    using Policy = Catlass::Gemm::MmadMx<Arch, EnableUnitFlag, 2, L0CStages, false, 2, 2, 2, 2>;
+    using Policy = Catlass::Gemm::MmadMx<Arch, EnableUnitFlag, 2, L0CStages, EnableL1Resident,
+                                         L1AStages, L1BStages, L0AStages, L0BStages>;
     using L1Shape = tla::Shape<tla::Int<TileM>, tla::Int<TileN>, tla::Int<TileK>>;
     using L0Shape = tla::Shape<tla::Int<TileM>, tla::Int<TileN>, tla::Int<L0K>>;
     using BlockMmad =
@@ -136,6 +140,11 @@ public:
     {
         AscendC::SetFlag<AscendC::HardEvent::FIX_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::FIX_S>(0);
+    }
+
+    __aicore__ inline void RestoreStatus()
+    {
+        block_.RestoreStatus();
     }
 
     // Compute a single output tile C[mStart:mStart+tileM, nStart:nStart+tileN]
@@ -175,7 +184,7 @@ public:
 
         AscendC::GlobalTensor<ElementScale> gmSA;
         gmSA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(aScaleGm + aScaleOff));
-        gmSA.SetL2CacheHint(modeA);
+        gmSA.SetL2CacheHint(EnableL1Resident ? AscendC::CacheMode::CACHE_MODE_NORMAL : modeA);
 
         AscendC::GlobalTensor<ElementScale> gmSB;
         gmSB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(bScaleGm + bScaleOff));
@@ -237,14 +246,14 @@ public:
 
         AscendC::GlobalTensor<ElementScale> gmSA;
         gmSA.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(aScaleGm + aScaleOff));
-        gmSA.SetL2CacheHint(modeA);
+        gmSA.SetL2CacheHint(EnableL1Resident ? AscendC::CacheMode::CACHE_MODE_NORMAL : modeA);
 
         AscendC::GlobalTensor<ElementScale> gmSB;
         gmSB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementScale*>(bScaleGm + bScaleOff));
         gmSB.SetL2CacheHint(modeB);
 
-        const uint32_t halfRows = (mRows + 1U) >> 1U;
-        AscendC::LocalTensor<OutElement> ubC(AscendC::TPosition::VECCALC, ubByteOffset, halfRows * dstStrideN);
+        const uint32_t m0Rows = (mRows <= 16U) ? mRows : (((mRows + 31U) >> 5U) << 4U);
+        AscendC::LocalTensor<OutElement> ubC(AscendC::TPosition::VECCALC, ubByteOffset, m0Rows * dstStrideN);
 
         auto av = tla::MakeTensor(gmA, tla::MakeLayout<ElementA, LayoutA>(mRows, fullK), Catlass::Arch::PositionGM{});
         auto bv = tla::MakeTensor(gmB, tla::MakeLayout<ElementB, LayoutB>(fullK, fullN - bColOffset),
@@ -275,8 +284,16 @@ using RoutedMxFp4Matmul = CatlassMxTileMatmul<fp4x2_e2m1_t, 256U, 256U, 512U, 25
 // Routed experts (L0C -> UB double-buffered CV path): 4-bit MXFP4 256x128 with DOUBLE-BUFFERED L0C (L0C_STAGES=2)!
 //   256*128*4B = 128 KB/stage -> 2x128KB = 256KB fits L0C -> PIPE_M & PIPE_FIX(L0C->UB) overlap 100%!
 using RoutedMxFp4MatmulUb = CatlassMxTileMatmul<fp4x2_e2m1_t, 256U, 128U, 512U, 256U, false, 2U>;
+// Routed GMM1+GMM2 L0C->UB persistent matmul with ENABLE_L1_RESIDENT=true (skips 18/20 X MTE2 loads/wave!)
+// and 4-deep L1B prefetch (L1A=2*64KB + L1B=4*32KB + scales=32KB = 288 KB <= 512 KB, ZERO per-wave drains!)
+using RoutedGmm1UbMatmul =
+    CatlassMxTileMatmul<fp4x2_e2m1_t, 256U, 128U, 512U, 256U, false, 2U, true, 2U, 4U, 2U, 2U>;
 // Shared experts: 8-bit MXFP8 (TileM=256, TileN=256, TileK=256, L0K=128)
 using SharedMxFp8Matmul = CatlassMxTileMatmul<fp8_e4m3fn_t, 256U, 256U, 256U, 128U, true, 1U>;
+// Shared experts GMM1 L0C -> UB direct CV path (256x256, TileK=256, L0K=128, EnableUnitFlag=true!):
+//   Per-fractal hardware unitFlag overlaps PIPE_M and dual-AIV PIPE_FIX (L0C->UB) with ZERO L0C drain!
+using SharedMxFp8MatmulUb =
+    CatlassMxTileMatmul<fp8_e4m3fn_t, 256U, 256U, 256U, 128U, true, 1U>;
 
 }  // namespace MhMoeFfn::Device
 
