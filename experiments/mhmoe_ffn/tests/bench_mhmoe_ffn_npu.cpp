@@ -121,26 +121,32 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
     std::mt19937 rng(12345);
     std::normal_distribution<float> dist(0.0F, 0.5F);
 
-    // Balanced routing (or random distinct top-k routing when randomRouting == true)
+    // Balanced routing (or random distinct top-k routing when randomRouting == true).
+    // For multi-head (headsLocal > 1 and E % headsLocal == 0), each head h owns disjoint experts [h*E_h, (h+1)*E_h).
+    const bool perHeadRouting = (cfg.headsLocal > 1U) && ((E % cfg.headsLocal) == 0U);
+    const uint32_t ePerHead = perHeadRouting ? (E / cfg.headsLocal) : E;
+    const uint32_t sHead = perHeadRouting ? cfg.numTokens : mTotal;
     if (randomRouting) {
-        std::uniform_int_distribution<uint32_t> eDist(0U, E - 1U);
+        std::uniform_int_distribution<uint32_t> eDist(0U, ePerHead - 1U);
         std::uniform_real_distribution<float> wDist(0.1F, 1.0F);
         for (uint32_t r = 0U; r < mTotal; ++r) {
+            const uint32_t headIdx = perHeadRouting ? (r / sHead) : 0U;
+            const uint32_t eBase = headIdx * ePerHead;
             float wSum = 0.0F;
             for (uint32_t s = 0U; s < k; ++s) {
-                uint32_t eid = eDist(rng);
+                uint32_t localE = eDist(rng);
                 bool dup = true;
                 while (dup) {
                     dup = false;
                     for (uint32_t prev = 0U; prev < s; ++prev) {
-                        if (hIds[static_cast<size_t>(r) * k + prev] == static_cast<int32_t>(eid)) {
-                            eid = (eid + 1U) % E;
+                        if (hIds[static_cast<size_t>(r) * k + prev] == static_cast<int32_t>(eBase + localE)) {
+                            localE = (localE + 1U) % ePerHead;
                             dup = true;
                             break;
                         }
                     }
                 }
-                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>(eid);
+                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>(eBase + localE);
                 const float wv = wDist(rng);
                 hWts[static_cast<size_t>(r) * k + s] = wv;
                 wSum += wv;
@@ -151,10 +157,13 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
         }
     } else {
         for (uint32_t r = 0U; r < mTotal; ++r) {
-            const uint32_t baseE = (r * k) % E;
+            const uint32_t headIdx = perHeadRouting ? (r / sHead) : 0U;
+            const uint32_t rLocal = perHeadRouting ? (r % sHead) : r;
+            const uint32_t eBase = headIdx * ePerHead;
+            const uint32_t baseE = (rLocal * k) % ePerHead;
             const float wVal = 1.0F / static_cast<float>(k);
             for (uint32_t s = 0U; s < k; ++s) {
-                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>((baseE + s) % E);
+                hIds[static_cast<size_t>(r) * k + s] = static_cast<int32_t>(eBase + ((baseE + s) % ePerHead));
                 hWts[static_cast<size_t>(r) * k + s] = wVal;
             }
         }
@@ -382,12 +391,14 @@ NpuRunResult RunCaseOnNpu(const MhMoeFfnConfig& cfg, aclrtStream stream, uint64_
                       << ") | SharedGMM2(C): " << toMs(prof[25], prof[26]) << " ms (+notify="
                       << toMs(prof[26], prof[27]) << ") | Wall: " << toMs(prof[5], prof[7]) << " ms\n";
         }
-        if (cfg.uRows == 100U) {
-            std::cout << "  [FINE-GRAINED TRACE (uRows=100, sys_cnt_freq=" << (totCyc / (res.medianMs * 1e3))
-                      << " MHz)]\n"
+        if (cfg.uRows == 100U || cfg.uRows == 105U || cfg.uRows == 106U) {
+            std::cout << "  [FINE-GRAINED TRACE (uRows=" << cfg.uRows << ", sys_cnt_freq="
+                      << (totCyc / (res.medianMs * 1e3)) << " MHz)]\n"
                       << "    AIC0 Stage2 (" << prof[42] << " waves): GMM1=" << cycToMs(prof[40])
-                      << " ms, GMM2=" << cycToMs(prof[41]) << " ms, sum=" << cycToMs(prof[40] + prof[41]) << " ms\n"
-                      << "    AIV0 Stage2 (" << prof[37] << " waves): WaitSlotBFree=" << cycToMs(prof[36])
+                      << " ms, GMM2=" << cycToMs(prof[41]) << " ms, sum=" << cycToMs(prof[40] + prof[41]) << " ms\n";
+        }
+        if (cfg.uRows == 100U) {
+            std::cout << "    AIV0 Stage2 (" << prof[37] << " waves): WaitSlotBFree=" << cycToMs(prof[36])
                       << " ms, RoutedActQ=" << cycToMs(prof[35]) << " ms, WaveGatherScale=" << cycToMs(prof[32])
                       << " ms, SharedActQ_inLoop(" << prof[38] << " chunks)=" << cycToMs(prof[33])
                       << " ms, SharedActQ_epilogue(" << prof[39] << " chunks)=" << cycToMs(prof[34]) << " ms\n";
@@ -458,7 +469,8 @@ void PrintBenchSummary(const std::string& label, const MhMoeFfnConfig& cfg, cons
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "=== [NPU BENCH] " << label << " ===\n";
     std::cout << "  Shape: routed=[" << static_cast<uint64_t>(mTotal) << ", " << cfg.headDim
-              << "] (E=" << cfg.numRoutedExperts << ", topK=" << cfg.topK << ", I=" << cfg.expertInterDim
+              << "] (H=" << cfg.headsLocal << "x" << cfg.numTokens << ", E=" << cfg.numRoutedExperts
+              << ", topK=" << cfg.topK << ", I=" << cfg.expertInterDim
               << "), shared=[" << static_cast<uint64_t>(shM) << ", " << static_cast<uint32_t>(shD)
               << "] (S=" << cfg.numSharedExperts << ", SI=" << cfg.sharedInterDim
               << "), act=" << (cfg.activation == ActivationType::SWIGLU7 ? "SwiGLU7"
@@ -486,6 +498,10 @@ int main(int argc, char** argv)
     bool runStageProf = false;
     bool runSeq32k = false;
     bool runHp4Only = false;
+    bool runH1Only = false;
+    bool runH3_28 = false;
+    bool runMsprofH3 = false;
+    bool runMsprofH3_28 = false;
     bool randomBench = false;
     bool accOnly = false;
     uint32_t stageProfTokens = 98304U;
@@ -497,6 +513,10 @@ int main(int argc, char** argv)
         else if (std::string(argv[a]) == "--profile") runProfile = true;
         else if (std::string(argv[a]) == "--seq32k") runSeq32k = true;
         else if (std::string(argv[a]) == "--hp4") runHp4Only = true;
+        else if (std::string(argv[a]) == "--h1") runH1Only = true;
+        else if (std::string(argv[a]) == "--h3-28") runH3_28 = true;
+        else if (std::string(argv[a]) == "--msprof-h3") runMsprofH3 = true;
+        else if (std::string(argv[a]) == "--msprof-h3-28") runMsprofH3_28 = true;
         else if (std::string(argv[a]) == "--random-routing") randomBench = true;
         else if (std::string(argv[a]) == "--acc-only") accOnly = true;
         else if (std::string(argv[a]) == "--stage-prof") runStageProf = true;
@@ -556,7 +576,75 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    if (runMsprofH3 || runMsprofH3_28 || runH3_28) {
+        MhMoeFfnConfig cfg;
+        cfg.numTokens = 121010U;
+        cfg.headsLocal = 3U;
+        cfg.headDim = 256U;
+        cfg.numRoutedExperts = 768U;
+        cfg.topK = 6U;
+        cfg.expertInterDim = 1280U;
+        cfg.activation = ActivationType::SWIGLU7;
+        cfg.numSharedExperts = 2U;
+        cfg.sharedInterDim = 1280U;
+        cfg.sharedNumTokens = 30253U;
+        cfg.sharedHiddenDim = 3072U;
+        cfg.tileM = 256U;
+        cfg.tileN = 256U;
+        cfg.blockDim = (runH3_28 || runMsprofH3_28) ? 28U : aiCoreCnt;
+        const int warmup = (runMsprofH3 || runMsprofH3_28) ? 2 : 3;
+        const int iters = (runMsprofH3 || runMsprofH3_28) ? 5 : 10;
+        const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, warmup, iters, randomBench);
+        PrintBenchSummary(
+            std::string("MAGI-2-preview 540p SP4 (H=3, ") +
+                ((runH3_28 || runMsprofH3_28) ? "28-AIC" : "32-AIC") +
+                (randomBench ? ", RANDOM" : ", BALANCED") +
+                "): Routed [3x121010=363030, 256] E=768 + Shared [2, 30253, 3072]",
+            cfg, r);
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    }
+
     if (runHp4Only) {
+        struct H3Shape {
+            uint32_t shM;
+            uint32_t sHead;
+            const char* name;
+        };
+        const H3Shape shapes[3] = {
+            {30253U, 121010U, "540p SP4 (PR#1175 3mod, H=3): Routed [3x121010=363030, 256] E=768 + Shared [2, 30253, 3072]"},
+            {32768U, 131072U, "seq=32K hp=4 (H=3): Routed [3x128K=384K, 256] E=768 + Shared [2, 32K, 3072]"},
+            {8192U, 32768U, "seq=8K hp=4 (H=3): Routed [3x32K=96K, 256] E=768 + Shared [2, 8K, 3072]"},
+        };
+        for (const auto& sh : shapes) {
+            MhMoeFfnConfig cfg;
+            cfg.numTokens = sh.sHead;
+            cfg.headsLocal = 3U;
+            cfg.headDim = 256U;
+            cfg.numRoutedExperts = 768U;
+            cfg.topK = 6U;
+            cfg.expertInterDim = 1280U;
+            cfg.activation = ActivationType::SWIGLU7;
+            cfg.numSharedExperts = 2U;
+            cfg.sharedInterDim = 1280U;
+            cfg.sharedNumTokens = sh.shM;
+            cfg.sharedHiddenDim = 3072U;
+            cfg.tileM = 256U;
+            cfg.tileN = 256U;
+            cfg.blockDim = aiCoreCnt;
+            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 10, randomBench);
+            PrintBenchSummary(
+                std::string("MAGI-2-preview ") + sh.name + (randomBench ? " [RANDOM]" : " [BALANCED]"), cfg, r);
+        }
+        ACL_CHECK(aclrtDestroyStream(stream));
+        ACL_CHECK(aclrtResetDevice(deviceId));
+        ACL_CHECK(aclFinalize());
+        return 0;
+    }
+
+    if (runH1Only) {
         for (uint32_t seq : {32768U, 8192U}) {
             MhMoeFfnConfig cfg;
             cfg.numTokens = seq * 4U;
@@ -576,10 +664,10 @@ int main(int argc, char** argv)
             const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 10, randomBench);
             PrintBenchSummary(
                 (seq == 32768U)
-                    ? (randomBench ? "MAGI-2-preview (seq=32K, hp=4, RANDOM): Routed [128K, 256] + Shared [2, 32K, 3072]"
-                                   : "MAGI-2-preview (seq=32K, hp=4): Routed [128K, 256] + Shared [2, 32K, 3072] (S=2, SwiGLU7)")
-                    : (randomBench ? "MAGI-2-preview (seq=8K, hp=4, RANDOM): Routed [32K, 256] + Shared [2, 8K, 3072]"
-                                   : "MAGI-2-preview (seq=8K, hp=4): Routed [32K, 256] + Shared [2, 8K, 3072] (S=2, SwiGLU7)"),
+                    ? (randomBench ? "MAGI-2-preview (seq=32K, hp=4, H=1, RANDOM): Routed [128K, 256] + Shared [2, 32K, 3072]"
+                                   : "MAGI-2-preview (seq=32K, hp=4, H=1): Routed [128K, 256] + Shared [2, 32K, 3072] (S=2, SwiGLU7)")
+                    : (randomBench ? "MAGI-2-preview (seq=8K, hp=4, H=1, RANDOM): Routed [32K, 256] + Shared [2, 8K, 3072]"
+                                   : "MAGI-2-preview (seq=8K, hp=4, H=1): Routed [32K, 256] + Shared [2, 8K, 3072] (S=2, SwiGLU7)"),
                 cfg, r);
         }
         ACL_CHECK(aclrtDestroyStream(stream));
@@ -621,26 +709,26 @@ int main(int argc, char** argv)
     if (runProfile) {
         for (uint32_t mode : {100U, 105U, 106U, 107U}) {
             MhMoeFfnConfig cfg;
-            cfg.numTokens = 131072U;
-            cfg.headsLocal = 1U;
+            cfg.numTokens = 121010U;
+            cfg.headsLocal = 3U;
             cfg.headDim = 256U;
-            cfg.numRoutedExperts = 256U;
+            cfg.numRoutedExperts = 768U;
             cfg.topK = 6U;
             cfg.expertInterDim = 1280U;
             cfg.activation = ActivationType::SWIGLU7;
             cfg.numSharedExperts = 2U;
             cfg.sharedInterDim = 1280U;
-            cfg.sharedNumTokens = 32768U;
+            cfg.sharedNumTokens = 30253U;
             cfg.sharedHiddenDim = 3072U;
             cfg.tileM = 256U;
             cfg.tileN = 256U;
             cfg.uRows = mode;
             cfg.blockDim = aiCoreCnt;
-            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 5);
-            const char* lbl = (mode == 100U) ? "[PROFILE 32K hp=4 FULL]"
-                                             : (mode == 105U ? "[PROFILE 32K hp=4 EarlyUnp-OFF]"
-                                                             : (mode == 106U ? "[PROFILE 32K hp=4 Stage2 CUBE-ONLY]"
-                                                                             : "[PROFILE 32K hp=4 Stage2 VEC-ONLY]"));
+            const auto r = RunCaseOnNpu(cfg, stream, fftsAddr, false, 3, 5, randomBench);
+            const char* lbl = (mode == 100U) ? "[PROFILE 540p SP4 H=3 FULL]"
+                                             : (mode == 105U ? "[PROFILE 540p SP4 H=3 EarlyUnp-OFF]"
+                                                             : (mode == 106U ? "[PROFILE 540p SP4 H=3 Stage2 CUBE-ONLY]"
+                                                                             : "[PROFILE 540p SP4 H=3 Stage2 VEC-ONLY]"));
             PrintBenchSummary(lbl, cfg, r);
         }
         ACL_CHECK(aclrtDestroyStream(stream));
@@ -749,7 +837,7 @@ int main(int argc, char** argv)
                   << res4.cosVsQuantRef << ", relL2=" << res4.relL2VsQuantRef << ", maxAbsDiff=" << res4.maxAbsDiff
                   << ", median=" << std::setprecision(3) << res4.medianMs << " ms" << std::endl;
 
-        std::cerr << "[RUN ACC 4/4] accCfg (96x256, E=16, shM=8)...\n" << std::flush;
+        std::cerr << "[RUN ACC 4/6] accCfg (96x256, E=16, shM=8)...\n" << std::flush;
         MhMoeFfnConfig accCfg;
         accCfg.numTokens = 96U;
         accCfg.headsLocal = 1U;
@@ -770,6 +858,52 @@ int main(int argc, char** argv)
                   << "[NPU ACC] MAGI-2-preview SwiGLU7 (routed 96x256 + shared 8x3072, S=2): routed_y cos="
                   << res.cosVsQuantRef << ", relL2=" << res.relL2VsQuantRef << ", maxAbsDiff=" << res.maxAbsDiff
                   << ", median=" << std::setprecision(3) << res.medianMs << " ms" << std::endl;
+
+        std::cerr << "[RUN ACC 5/6] accCfg5 (H=3, 3x128=384x256, E=768 RANDOM per-head, odd shM=301, 32-AIC)...\n"
+                  << std::flush;
+        MhMoeFfnConfig accCfg5;
+        accCfg5.numTokens = 128U;
+        accCfg5.headsLocal = 3U;
+        accCfg5.headDim = 256U;
+        accCfg5.numRoutedExperts = 768U;
+        accCfg5.topK = 6U;
+        accCfg5.expertInterDim = 1280U;
+        accCfg5.activation = ActivationType::SWIGLU7;
+        accCfg5.numSharedExperts = 2U;
+        accCfg5.sharedInterDim = 1280U;
+        accCfg5.sharedNumTokens = 301U;  // odd 256+45 -> tests 32+13 split & sIdx=1 scale offset!
+        accCfg5.sharedHiddenDim = 3072U;
+        accCfg5.tileM = 256U;
+        accCfg5.tileN = 256U;
+        accCfg5.blockDim = aiCoreCnt;
+        const auto res5 = RunCaseOnNpu(accCfg5, stream, fftsAddr, true, 1, 2, true);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[NPU ACC H=3 E=768 ODD-SHM] SwiGLU7 (routed 3x128x256 E=768 + shared 301x3072, S=2): routed_y cos="
+                  << res5.cosVsQuantRef << ", relL2=" << res5.relL2VsQuantRef << ", maxAbsDiff=" << res5.maxAbsDiff
+                  << ", median=" << std::setprecision(3) << res5.medianMs << " ms" << std::endl;
+
+        std::cerr << "[RUN ACC 6/6] accCfg6 (H=3, 3x128=384x256, E=24 Wave-Pair RANDOM per-head, odd shM=301, 2-AIC)...\n"
+                  << std::flush;
+        MhMoeFfnConfig accCfg6;
+        accCfg6.numTokens = 128U;
+        accCfg6.headsLocal = 3U;
+        accCfg6.headDim = 256U;
+        accCfg6.numRoutedExperts = 24U;
+        accCfg6.topK = 6U;
+        accCfg6.expertInterDim = 1280U;
+        accCfg6.activation = ActivationType::SWIGLU7;
+        accCfg6.numSharedExperts = 2U;
+        accCfg6.sharedInterDim = 256U;
+        accCfg6.sharedNumTokens = 301U;
+        accCfg6.sharedHiddenDim = 512U;
+        accCfg6.tileM = 256U;
+        accCfg6.tileN = 256U;
+        accCfg6.blockDim = 2U;
+        const auto res6 = RunCaseOnNpu(accCfg6, stream, fftsAddr, true, 1, 2, true);
+        std::cout << std::fixed << std::setprecision(6)
+                  << "[NPU ACC H=3 WAVE-PAIR] SwiGLU7 (routed 3x128x256 E=24 + shared 301x512, S=2): routed_y cos="
+                  << res6.cosVsQuantRef << ", relL2=" << res6.relL2VsQuantRef << ", maxAbsDiff=" << res6.maxAbsDiff
+                  << ", median=" << std::setprecision(3) << res6.medianMs << " ms" << std::endl;
     }
     if (accOnly) {
         ACL_CHECK(aclrtDestroyStream(stream));

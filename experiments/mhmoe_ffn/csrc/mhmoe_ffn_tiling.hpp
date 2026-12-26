@@ -94,7 +94,7 @@ struct MhMoeFfnTilingData {
     uint32_t splitAct;           // 1 = split shared ActQ into actRows chunks to gap-fill Cube
     uint32_t actRows;            // max rows per shared ActQ chunk (default = 64)
     uint32_t blockDim;           // AIC core count (each AIC paired with 2 AIVs)
-    uint32_t reserved0;
+    uint32_t stage2SchedStride;  // Max 8B Stage 2 tasks reserved per AIC core in offStage2Sched
 
     // Precomputed workspace byte offsets (all 512B aligned)
     uint64_t offExpertCounts;       // int32 [E]
@@ -112,6 +112,7 @@ struct MhMoeFfnTilingData {
     uint64_t offSharedActFp8;       // uint8 [S * mTotal, SI] (Scheme 1 HBM writeback, MXFP8)
     uint64_t offSharedActScale;     // uint8 [S * mTotal, ScaleColsForDim(SI)] (E8M0)
     uint64_t offSharedOutBf16;      // bf16  [S * mTotal, D]
+    uint64_t offStage2Sched;        // uint32 phaseEnd[blockDim*3] (512B-aligned) + packed 8B tasks[blockDim*stride]
     uint64_t offSyncFlags;          // int32 [sync flag area for cross-core CV pipeline]
     uint64_t totalWorkspaceBytes;
 
@@ -158,11 +159,9 @@ struct MhMoeFfnTilingData {
                (uRows != 102U);
     }
 
-    // Ascend 950 Wave-Pair L1A+L1B-resident Routed FFN pipeline (headDim == 256, L0C->UB):
-    // Pins X+XScale for 2 waves in disjoint L1 [0..68KB), reuses W1+W1Scale 2x across (w0,w1),
-    // and interleaves 4 GMM2 tiles across disjoint L1 [136..352KB)! Enabled when >=4 waves/expert
-    // (e.g. seq=32K hp=4: 12 waves/expert) or small-E unit tests; seq=8K (3 waves/expert) uses
-    // single-wave pipelined path to avoid single-wave FlushPending bubbles.
+    // Ascend 950 Hybrid Wave-Pair (GMM1=256x128 + GMM2=128x256, L0C->UB):
+    // Pins X+XScale for 2 waves in L1A, reuses W1 2x in L1B+L0B, and runs single-tile 128x256 GMM2
+    // (1x slotB read + 4x W2 L1 reuse + contiguous 256-col GM write) on 32K (>=1024 rows/expert) & small E!
     MHMOE_HD constexpr bool UseRoutedWavePair() const
     {
         return UseRoutedL0CToUb() && (headDim == 256U) && (slotB >= 2U) && (topK == 6U) &&
@@ -305,9 +304,10 @@ inline bool BuildMhMoeFfnTiling(const MhMoeFfnConfig& cfg, MhMoeFfnTilingData& o
     const uint64_t shD = out.sharedD;
     const bool separateSharedY = (S > 0U) && (shM != out.mTotal || shD != D);
     if (S > 0U) {
+        const uint64_t shMStride = out.UseSharedGmm1L0CToUb() ? AlignUpU64(shM, 32ULL) : shM;
         out.offSharedGmm1Out = out.UseSharedGmm1L0CToUb() ? alloc(64ULL) : alloc(S * shM * branches * SI * 2ULL);
-        out.offSharedActFp8 = alloc(S * shM * SI);
-        out.offSharedActScale = alloc(S * shM * scaleColsSI);
+        out.offSharedActFp8 = alloc(S * shMStride * SI);
+        out.offSharedActScale = alloc(S * shMStride * scaleColsSI);
         // When separateSharedY, SharedGMM2 writes directly to user output sharedY [S, sharedM, sharedD]
         out.offSharedOutBf16 = separateSharedY ? cursor : alloc(S * shM * shD * 2ULL);
     } else {
@@ -316,6 +316,16 @@ inline bool BuildMhMoeFfnTiling(const MhMoeFfnConfig& cfg, MhMoeFfnTilingData& o
         out.offSharedActScale = cursor;
         out.offSharedOutBf16 = cursor;
     }
+
+    // Stage 2 per-phase 32-way parallel schedule (computed by subBlockIdx==0 AIVs in ~3us inside ShActTail):
+    //   header: phaseEnd[blockDim][16] (64B-aligned per AIC -> zero false sharing; aligned to 512B)
+    //   body:   tasks[blockDim][stage2SchedStride * 2] (8B/task: {w0, rowStart0}; stride multiple of 8 -> 64B-aligned)
+    const uint64_t maxStage2TasksTotal = (routes / out.tileM) + static_cast<uint64_t>(out.numRoutedExperts) + 1ULL;
+    const uint64_t schedStride = AlignUpU64(CeilDivU64(maxStage2TasksTotal, out.blockDim) + 32ULL, 8ULL);
+    out.stage2SchedStride = static_cast<uint32_t>(schedStride);
+    const uint64_t schedHeaderBytes = AlignUpU64(static_cast<uint64_t>(out.blockDim) * 64ULL, kAlign512);
+    const uint64_t schedBodyBytes = static_cast<uint64_t>(out.blockDim) * schedStride * 2ULL * sizeof(uint32_t);
+    out.offStage2Sched = alloc(schedHeaderBytes + schedBodyBytes);
 
     // Cross-core CV synchronization flags (per AIC core * slots + global barriers)
     const uint64_t syncWords = static_cast<uint64_t>(out.blockDim) * 64ULL + 1024ULL;

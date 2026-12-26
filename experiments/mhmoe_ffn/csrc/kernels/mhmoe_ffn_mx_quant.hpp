@@ -245,13 +245,12 @@ __aicore__ inline void ComputeMxE8M0ScaleFinite(__ubuf__ uint16_t* maxExp, __ubu
         AscendC::Reg::RegTensor<uint16_t> maxExpReg, outMaxExpReg, sharedExpReg, outScaleReg, expBiasReg, recipReg;
         AscendC::Reg::Duplicate(outMaxExpReg, outMaxExp);
         AscendC::Reg::Duplicate(expBiasReg, kBf16ExpBias);
-        AscendC::Reg::MaskReg belowMaxMask, scaleMask;
+        AscendC::Reg::MaskReg scaleMask;
         for (uint16_t i = 0; i < scaleLoopCount; ++i) {
             scaleMask = AscendC::Reg::UpdateMask<uint16_t>(scaleCount);
             AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
                 maxExpReg, maxExp, kScaleElemsPerVec);
-            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::LE>(belowMaxMask, maxExpReg, outMaxExpReg, scaleMask);
-            AscendC::Reg::Select<uint16_t>(maxExpReg, outMaxExpReg, maxExpReg, belowMaxMask);
+            AscendC::Reg::Max(maxExpReg, maxExpReg, outMaxExpReg, scaleMask);
             AscendC::Reg::Sub(sharedExpReg, maxExpReg, outMaxExpReg, scaleMask);
             AscendC::Reg::ShiftRights(outScaleReg, sharedExpReg, kBf16ExpShift, scaleMask);
             AscendC::Reg::Sub(recipReg, expBiasReg, sharedExpReg, scaleMask);

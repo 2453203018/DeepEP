@@ -510,24 +510,20 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                 AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
                 AscendC::Reg::Maxs(u0b, u0b, kNegLimitU, fullMask);
                 AscendC::Reg::Maxs(u1b, u1b, kNegLimitU, fullMask);
-                AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
-                AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
-                AscendC::Reg::Adds(u0b, u0b, kOne, fullMask);
-                AscendC::Reg::Adds(u1b, u1b, kOne, fullMask);
-                AscendC::Reg::Mul(g0a, g0a, u0a, fullMask);
-                AscendC::Reg::Mul(g1a, g1a, u1a, fullMask);
-                AscendC::Reg::Mul(g0b, g0b, u0b, fullMask);
-                AscendC::Reg::Mul(g1b, g1b, u1b, fullMask);
+                AscendC::Reg::MulDstAdd(u0a, g0a, g0a, fullMask);
+                AscendC::Reg::MulDstAdd(u1a, g1a, g1a, fullMask);
+                AscendC::Reg::MulDstAdd(u0b, g0b, g0b, fullMask);
+                AscendC::Reg::MulDstAdd(u1b, g1b, g1b, fullMask);
 
                 AscendC::Reg::Adds(e0a, e0a, kOne, fullMask);
                 AscendC::Reg::Adds(e1a, e1a, kOne, fullMask);
                 AscendC::Reg::Adds(e0b, e0b, kOne, fullMask);
                 AscendC::Reg::Adds(e1b, e1b, kOne, fullMask);
 
-                AscendC::Reg::Div<half, &kFastDivMode>(g0a, g0a, e0a, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g1a, g1a, e1a, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g0b, g0b, e0b, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g1b, g1b, e1b, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g0a, u0a, e0a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g1a, u1a, e1a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g0b, u0b, e0b, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g1b, u1b, e1b, fullMask);
 
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0a, g0a, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1a, g1a, fullMask);
@@ -579,14 +575,12 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
                 AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
                 AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
-                AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
-                AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
-                AscendC::Reg::Mul(g0a, g0a, u0a, fullMask);
-                AscendC::Reg::Mul(g1a, g1a, u1a, fullMask);
+                AscendC::Reg::MulDstAdd(u0a, g0a, g0a, fullMask);
+                AscendC::Reg::MulDstAdd(u1a, g1a, g1a, fullMask);
                 AscendC::Reg::Adds(e0a, e0a, kOne, fullMask);
                 AscendC::Reg::Adds(e1a, e1a, kOne, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g0a, g0a, e0a, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g1a, g1a, e1a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g0a, u0a, e0a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g1a, u1a, e1a, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0a, g0a, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1a, g1a, fullMask);
                 AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
@@ -644,15 +638,13 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
                 AscendC::Reg::Mins(u1, u1, kLimit, fullMask);
                 AscendC::Reg::Maxs(u0, u0, kNegLimitU, fullMask);
                 AscendC::Reg::Maxs(u1, u1, kNegLimitU, fullMask);
-                AscendC::Reg::Adds(u0, u0, kOne, fullMask);
-                AscendC::Reg::Adds(u1, u1, kOne, fullMask);
-                AscendC::Reg::Mul(g0, g0, u0, fullMask);
-                AscendC::Reg::Mul(g1, g1, u1, fullMask);
+                AscendC::Reg::MulDstAdd(u0, g0, g0, fullMask);
+                AscendC::Reg::MulDstAdd(u1, g1, g1, fullMask);
 
                 AscendC::Reg::Adds(e0, e0, kOne, fullMask);
                 AscendC::Reg::Adds(e1, e1, kOne, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g0, g0, e0, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g1, g1, e1, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g0, u0, e0, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g1, u1, e1, fullMask);
 
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0, g0, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1, g1, fullMask);
@@ -673,6 +665,237 @@ __aicore__ inline void RunSwiGlu7Fp16AndMaxExpDeintlv(__ubuf__ half* gateSrc, __
             }
         }
         AscendC::Reg::DataCopyUnAlignPost(maxExpDst, unalignReg, 0);
+    }
+}
+
+// 1-Pass Fused FP16 SwiGLU7 -> In-Register E8M0 Scale + 4-Step Interleave Broadcast -> Direct MXFP4 Store!
+// Eliminates the 32 KB actUb write, 32 KB actUb reload, and 2 PipeBarrier<PIPE_V>() per 128x128 wave slice!
+// Input: gateSrc/upSrc contiguous [2*rowPairs, 128] FP16 (2 rows = 256 elems per unit, 2x unrolled = 4 rows/iter).
+// Output: qOutDst [2*rowPairs, 64] packed MXFP4, rawScU16Scratch [2*rowPairs*4] uint16 E8M0 scales (pack via PackMxScalesU16ToU8).
+__aicore__ inline void RunSwiGlu7Fp16ToMxFp4Direct(__ubuf__ half* gateSrc, __ubuf__ half* upSrc,
+                                                   __ubuf__ int8_t* qOutDst, __ubuf__ uint16_t* rawScU16Scratch,
+                                                   uint32_t rowPairs)
+{
+    const half kOne = static_cast<half>(1.0F);
+    const half kLimit = static_cast<half>(7.0F);
+    const half kNegLimitG = static_cast<half>(-6.15F);
+    const half kNegLimitU = static_cast<half>(-7.0F);
+    const half kNegAlpha = static_cast<half>(-1.702F);
+    const uint16_t pairIters = static_cast<uint16_t>(rowPairs >> 1U);
+    int64_t inStep = 256;
+    int64_t scStep = kScaleElemsPerDataLoop;  // 8
+    int64_t outStep = kFp4OutBytesPerStore;   // 64
+
+    __VEC_SCOPE__
+    {
+        AscendC::Reg::RegTensor<half> g0a, g1a, u0a, u1a, e0a, e1a;
+        AscendC::Reg::RegTensor<half> g0b, g1b, u0b, u1b, e0b, e1b;
+        AscendC::Reg::RegTensor<bfloat16_t> out0a, out1a, out0b, out1b;
+        AscendC::Reg::RegTensor<uint16_t> expMaskReg, outMaxExpReg, expBiasReg;
+        AscendC::Reg::RegTensor<uint16_t> maxEa, maxEb, shEa, shEb, outScEa, outScEb, recEa, recEb, tmpR;
+        AscendC::Reg::RegTensor<fp4x2_e2m1_t> oa0, oa1, ob0, ob1;
+        AscendC::Reg::Duplicate(expMaskReg, kBf16ExpMask);
+        AscendC::Reg::Duplicate(outMaxExpReg, kFp4E2M1MaxExp);
+        AscendC::Reg::Duplicate(expBiasReg, kBf16ExpBias);
+        AscendC::Reg::MaskReg fullMask = AscendC::Reg::CreateMask<half, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::UnalignReg unalignReg;
+
+        for (uint16_t r = 0; r < pairIters; ++r) {
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(g0a, g1a, gateSrc, inStep);
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(g0b, g1b, gateSrc, inStep);
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(u0a, u1a, upSrc, inStep);
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(u0b, u1b, upSrc, inStep);
+
+            AscendC::Reg::Mins(g0a, g0a, kLimit, fullMask);
+            AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
+            AscendC::Reg::Mins(g0b, g0b, kLimit, fullMask);
+            AscendC::Reg::Mins(g1b, g1b, kLimit, fullMask);
+            AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+            AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
+            AscendC::Reg::Maxs(g0b, g0b, kNegLimitG, fullMask);
+            AscendC::Reg::Maxs(g1b, g1b, kNegLimitG, fullMask);
+
+            AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
+            AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
+            AscendC::Reg::Muls(e0b, g0b, kNegAlpha, fullMask);
+            AscendC::Reg::Muls(e1b, g1b, kNegAlpha, fullMask);
+
+            AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
+            AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
+            AscendC::Reg::Exp<half, &kFastExpMode>(e0b, e0b, fullMask);
+            AscendC::Reg::Exp<half, &kFastExpMode>(e1b, e1b, fullMask);
+
+            AscendC::Reg::Mins(u0a, u0a, kLimit, fullMask);
+            AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
+            AscendC::Reg::Mins(u0b, u0b, kLimit, fullMask);
+            AscendC::Reg::Mins(u1b, u1b, kLimit, fullMask);
+            AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+            AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
+            AscendC::Reg::Maxs(u0b, u0b, kNegLimitU, fullMask);
+            AscendC::Reg::Maxs(u1b, u1b, kNegLimitU, fullMask);
+            AscendC::Reg::MulDstAdd(u0a, g0a, g0a, fullMask);
+            AscendC::Reg::MulDstAdd(u1a, g1a, g1a, fullMask);
+            AscendC::Reg::MulDstAdd(u0b, g0b, g0b, fullMask);
+            AscendC::Reg::MulDstAdd(u1b, g1b, g1b, fullMask);
+
+            AscendC::Reg::Adds(e0a, e0a, kOne, fullMask);
+            AscendC::Reg::Adds(e1a, e1a, kOne, fullMask);
+            AscendC::Reg::Adds(e0b, e0b, kOne, fullMask);
+            AscendC::Reg::Adds(e1b, e1b, kOne, fullMask);
+
+            AscendC::Reg::Div<half, &kFastDivMode>(g0a, u0a, e0a, fullMask);
+            AscendC::Reg::Div<half, &kFastDivMode>(g1a, u1a, e1a, fullMask);
+            AscendC::Reg::Div<half, &kFastDivMode>(g0b, u0b, e0b, fullMask);
+            AscendC::Reg::Div<half, &kFastDivMode>(g1b, u1b, e1b, fullMask);
+
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0a, g0a, fullMask);
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1a, g1a, fullMask);
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0b, g0b, fullMask);
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1b, g1b, fullMask);
+
+            // In-register per-32 max exponent -> E8M0 scale + reciprocal scale (ZERO actUb write/reload!)
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u0a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out0a, expMaskReg, fullMask);
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u1a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out1a, expMaskReg, fullMask);
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u0b,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out0b, expMaskReg, fullMask);
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u1b,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out1b, expMaskReg, fullMask);
+            AscendC::Reg::Max(maxEa, (AscendC::Reg::RegTensor<uint16_t>&)u0a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)u1a, fullMask);
+            AscendC::Reg::Max(maxEb, (AscendC::Reg::RegTensor<uint16_t>&)u0b,
+                              (AscendC::Reg::RegTensor<uint16_t>&)u1b, fullMask);
+            AscendC::Reg::ReduceMaxWithDataBlock(maxEa, maxEa, fullMask);
+            AscendC::Reg::ReduceMaxWithDataBlock(maxEb, maxEb, fullMask);
+
+            AscendC::Reg::Max(maxEa, maxEa, outMaxExpReg, fullMask);
+            AscendC::Reg::Max(maxEb, maxEb, outMaxExpReg, fullMask);
+            AscendC::Reg::Sub(shEa, maxEa, outMaxExpReg, fullMask);
+            AscendC::Reg::Sub(shEb, maxEb, outMaxExpReg, fullMask);
+            AscendC::Reg::ShiftRights(outScEa, shEa, kBf16ExpShift, fullMask);
+            AscendC::Reg::ShiftRights(outScEb, shEb, kBf16ExpShift, fullMask);
+            AscendC::Reg::DataCopyUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                rawScU16Scratch, outScEa, unalignReg, scStep);
+            AscendC::Reg::DataCopyUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                rawScU16Scratch, outScEb, unalignReg, scStep);
+
+            AscendC::Reg::Sub(recEa, expBiasReg, shEa, fullMask);
+            AscendC::Reg::Sub(recEb, expBiasReg, shEb, fullMask);
+
+            // 4-step in-register broadcast: [s0..s7] (8 lanes) -> [s0x16, s1x16, ..., s7x16] (128 lanes)!
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEb, tmpR, recEb, recEb);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEb, tmpR, recEb, recEb);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEb, tmpR, recEb, recEb);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEb, tmpR, recEb, recEb);
+
+            AscendC::Reg::Mul(out0a, out0a, (AscendC::Reg::RegTensor<bfloat16_t>&)recEa, fullMask);
+            AscendC::Reg::Mul(out1a, out1a, (AscendC::Reg::RegTensor<bfloat16_t>&)recEa, fullMask);
+            AscendC::Reg::Mul(out0b, out0b, (AscendC::Reg::RegTensor<bfloat16_t>&)recEb, fullMask);
+            AscendC::Reg::Mul(out1b, out1b, (AscendC::Reg::RegTensor<bfloat16_t>&)recEb, fullMask);
+            AscendC::Reg::Interleave(out0a, out1a, out0a, out1a);
+            AscendC::Reg::Interleave(out0b, out1b, out0b, out1b);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(oa0, out0a, fullMask);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(oa1, out1a, fullMask);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(ob0, out0b, fullMask);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(ob1, out1b, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)oa0, outStep, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)oa1, outStep, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)ob0, outStep, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)ob1, outStep, fullMask);
+        }
+
+        if ((rowPairs & 1U) != 0U) {
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(g0a, g1a, gateSrc, inStep);
+            AscendC::Reg::DataCopy<half, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::LoadDist::DIST_DINTLV_B16>(u0a, u1a, upSrc, inStep);
+            AscendC::Reg::Mins(g0a, g0a, kLimit, fullMask);
+            AscendC::Reg::Mins(g1a, g1a, kLimit, fullMask);
+            AscendC::Reg::Maxs(g0a, g0a, kNegLimitG, fullMask);
+            AscendC::Reg::Maxs(g1a, g1a, kNegLimitG, fullMask);
+            AscendC::Reg::Muls(e0a, g0a, kNegAlpha, fullMask);
+            AscendC::Reg::Muls(e1a, g1a, kNegAlpha, fullMask);
+            AscendC::Reg::Exp<half, &kFastExpMode>(e0a, e0a, fullMask);
+            AscendC::Reg::Exp<half, &kFastExpMode>(e1a, e1a, fullMask);
+            AscendC::Reg::Mins(u0a, u0a, kLimit, fullMask);
+            AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
+            AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
+            AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
+            AscendC::Reg::MulDstAdd(u0a, g0a, g0a, fullMask);
+            AscendC::Reg::MulDstAdd(u1a, g1a, g1a, fullMask);
+            AscendC::Reg::Adds(e0a, e0a, kOne, fullMask);
+            AscendC::Reg::Adds(e1a, e1a, kOne, fullMask);
+            AscendC::Reg::Div<half, &kFastDivMode>(g0a, u0a, e0a, fullMask);
+            AscendC::Reg::Div<half, &kFastDivMode>(g1a, u1a, e1a, fullMask);
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out0a, g0a, fullMask);
+            AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(out1a, g1a, fullMask);
+
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u0a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out0a, expMaskReg, fullMask);
+            AscendC::Reg::And((AscendC::Reg::RegTensor<uint16_t>&)u1a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)out1a, expMaskReg, fullMask);
+            AscendC::Reg::Max(maxEa, (AscendC::Reg::RegTensor<uint16_t>&)u0a,
+                              (AscendC::Reg::RegTensor<uint16_t>&)u1a, fullMask);
+            AscendC::Reg::ReduceMaxWithDataBlock(maxEa, maxEa, fullMask);
+            AscendC::Reg::Max(maxEa, maxEa, outMaxExpReg, fullMask);
+            AscendC::Reg::Sub(shEa, maxEa, outMaxExpReg, fullMask);
+            AscendC::Reg::ShiftRights(outScEa, shEa, kBf16ExpShift, fullMask);
+            AscendC::Reg::DataCopyUnAlign<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                rawScU16Scratch, outScEa, unalignReg, scStep);
+            AscendC::Reg::Sub(recEa, expBiasReg, shEa, fullMask);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Interleave(recEa, tmpR, recEa, recEa);
+            AscendC::Reg::Mul(out0a, out0a, (AscendC::Reg::RegTensor<bfloat16_t>&)recEa, fullMask);
+            AscendC::Reg::Mul(out1a, out1a, (AscendC::Reg::RegTensor<bfloat16_t>&)recEa, fullMask);
+            AscendC::Reg::Interleave(out0a, out1a, out0a, out1a);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(oa0, out0a, fullMask);
+            AscendC::Reg::Cast<fp4x2_e2m1_t, bfloat16_t, kCastBf16ToFp4>(oa1, out1a, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)oa0, outStep, fullMask);
+            AscendC::Reg::DataCopy<int8_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK4_B32>(
+                qOutDst, (AscendC::Reg::RegTensor<int8_t>&)oa1, outStep, fullMask);
+        }
+        AscendC::Reg::DataCopyUnAlignPost(rawScU16Scratch, unalignReg, 0);
+    }
+}
+
+__aicore__ inline void PackMxScalesU16ToU8(__ubuf__ uint16_t* rawScU16, __ubuf__ uint16_t* packedU8Dst,
+                                           uint32_t scaleCount)
+{
+    const uint16_t scaleLoops = static_cast<uint16_t>((scaleCount + 127U) / 128U);
+    __VEC_SCOPE__
+    {
+        AscendC::Reg::RegTensor<uint16_t> scReg;
+        AscendC::Reg::MaskReg scaleMask;
+        for (uint16_t i = 0; i < scaleLoops; ++i) {
+            scaleMask = AscendC::Reg::UpdateMask<uint16_t>(scaleCount);
+            AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
+                scReg, rawScU16, kScaleElemsPerVec);
+            AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE,
+                                   AscendC::Reg::StoreDist::DIST_PACK_B16>(
+                packedU8Dst, scReg, kScalePackElems, scaleMask);
+        }
     }
 }
 
@@ -871,14 +1094,12 @@ __aicore__ inline void RunSwiGlu7AndMaxExpDeintlv(__ubuf__ bfloat16_t* gateSrc, 
                 AscendC::Reg::Mins(u1a, u1a, kLimit, fullMask);
                 AscendC::Reg::Maxs(u0a, u0a, kNegLimitU, fullMask);
                 AscendC::Reg::Maxs(u1a, u1a, kNegLimitU, fullMask);
-                AscendC::Reg::Adds(u0a, u0a, kOne, fullMask);
-                AscendC::Reg::Adds(u1a, u1a, kOne, fullMask);
-                AscendC::Reg::Mul(g0a, g0a, u0a, fullMask);
-                AscendC::Reg::Mul(g1a, g1a, u1a, fullMask);
+                AscendC::Reg::MulDstAdd(u0a, g0a, g0a, fullMask);
+                AscendC::Reg::MulDstAdd(u1a, g1a, g1a, fullMask);
                 AscendC::Reg::Adds(e0a, e0a, kOne, fullMask);
                 AscendC::Reg::Adds(e1a, e1a, kOne, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g0a, g0a, e0a, fullMask);
-                AscendC::Reg::Div<half, &kFastDivMode>(g1a, g1a, e1a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g0a, u0a, e0a, fullMask);
+                AscendC::Reg::Div<half, &kFastDivMode>(g1a, u1a, e1a, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(gIn0a, g0a, fullMask);
                 AscendC::Reg::Cast<bfloat16_t, half, kCastFp16ToBf16>(gIn1a, g1a, fullMask);
                 AscendC::Reg::DataCopy<bfloat16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(
@@ -1216,6 +1437,78 @@ __aicore__ inline void RunHardwareHistogram256(__ubuf__ uint32_t* idsU32, __ubuf
                                                                                           fullU16);
         }
         (void)fullU32;
+    }
+}
+
+// Multi-head bank-verified 256-bin hardware histogram (for E > 256, e.g., H=3 E=768 with 256 experts/head).
+// Computes 256-bin histogram of (id & 0xFF) AND verifies in the SAME register pass that every valid ID in
+// [0, elemCount) lies in [expectedBank*256, expectedBank*256 + 255]. Writes 8 uint16 block-max flags to
+// badOutU16[0..7] (all zero <=> 100% bank-pure, histOutU16[0..255] is exact for bank expectedBank).
+__aicore__ inline void RunHardwareHistogramBank256(__ubuf__ uint32_t* idsU32, __ubuf__ uint16_t* histOutU16,
+                                                   __ubuf__ uint16_t* badOutU16, uint32_t elemCount,
+                                                   uint32_t expectedBank)
+{
+    const uint16_t loops = static_cast<uint16_t>((elemCount + 255U) / 256U);
+    uint32_t remU8 = elemCount;
+    uint32_t remU16 = elemCount;
+    const uint16_t expBankHi = static_cast<uint16_t>((expectedBank & 0xFFU) << 8U);
+    const uint16_t expHi16 = static_cast<uint16_t>(expectedBank >> 8U);
+    __VEC_SCOPE__
+    {
+        AscendC::Reg::MaskReg fullU16 = AscendC::Reg::CreateMask<uint16_t, AscendC::Reg::MaskPattern::ALL>();
+        AscendC::Reg::RegTensor<uint16_t> histP0, histP1, badAcc, oneReg, hiMaskReg, expBankReg, expHiReg;
+        AscendC::Reg::Duplicate(histP0, static_cast<uint16_t>(0), fullU16);
+        AscendC::Reg::Duplicate(histP1, static_cast<uint16_t>(0), fullU16);
+        AscendC::Reg::Duplicate(badAcc, static_cast<uint16_t>(0), fullU16);
+        AscendC::Reg::Duplicate(oneReg, static_cast<uint16_t>(1), fullU16);
+        AscendC::Reg::Duplicate(hiMaskReg, static_cast<uint16_t>(0xFF00U), fullU16);
+        AscendC::Reg::Duplicate(expBankReg, expBankHi, fullU16);
+        AscendC::Reg::Duplicate(expHiReg, expHi16, fullU16);
+        int64_t stepU32 = 64;
+        for (uint16_t i = 0; i < loops; ++i) {
+            AscendC::Reg::MaskReg maskU8 = AscendC::Reg::UpdateMask<uint8_t>(remU8);
+            AscendC::Reg::MaskReg maskU16a = AscendC::Reg::UpdateMask<uint16_t>(remU16);
+            AscendC::Reg::MaskReg maskU16b = AscendC::Reg::UpdateMask<uint16_t>(remU16);
+            AscendC::Reg::RegTensor<uint32_t> p0, p1, p2, p3;
+            AscendC::Reg::DataCopy<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(p0, idsU32, stepU32);
+            AscendC::Reg::DataCopy<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(p1, idsU32, stepU32);
+            AscendC::Reg::DataCopy<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(p2, idsU32, stepU32);
+            AscendC::Reg::DataCopy<uint32_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(p3, idsU32, stepU32);
+
+            AscendC::Reg::RegTensor<uint16_t> u16a, u16b, hiA, hiB, bankTmp;
+            AscendC::Reg::DeInterleave(u16a, hiA, (AscendC::Reg::RegTensor<uint16_t>&)p0,
+                                       (AscendC::Reg::RegTensor<uint16_t>&)p1);
+            AscendC::Reg::DeInterleave(u16b, hiB, (AscendC::Reg::RegTensor<uint16_t>&)p2,
+                                       (AscendC::Reg::RegTensor<uint16_t>&)p3);
+
+            AscendC::Reg::MaskReg neMask;
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(neMask, hiA, expHiReg, maskU16a);
+            AscendC::Reg::Select<uint16_t>(badAcc, oneReg, badAcc, neMask);
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(neMask, hiB, expHiReg, maskU16b);
+            AscendC::Reg::Select<uint16_t>(badAcc, oneReg, badAcc, neMask);
+            AscendC::Reg::And(bankTmp, u16a, hiMaskReg, maskU16a);
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(neMask, bankTmp, expBankReg, maskU16a);
+            AscendC::Reg::Select<uint16_t>(badAcc, oneReg, badAcc, neMask);
+            AscendC::Reg::And(bankTmp, u16b, hiMaskReg, maskU16b);
+            AscendC::Reg::Compare<uint16_t, AscendC::CMPMODE::NE>(neMask, bankTmp, expBankReg, maskU16b);
+            AscendC::Reg::Select<uint16_t>(badAcc, oneReg, badAcc, neMask);
+
+            AscendC::Reg::RegTensor<uint8_t> b8Reg, b8tmp;
+            AscendC::Reg::DeInterleave(b8Reg, b8tmp, (AscendC::Reg::RegTensor<uint8_t>&)u16a,
+                                       (AscendC::Reg::RegTensor<uint8_t>&)u16b);
+            AscendC::Reg::Histograms<uint8_t, uint16_t, AscendC::Reg::HistogramsBinType::BIN0,
+                                     AscendC::Reg::HistogramsType::FREQUENCY>(histP0, b8Reg, maskU8);
+            AscendC::Reg::Histograms<uint8_t, uint16_t, AscendC::Reg::HistogramsBinType::BIN1,
+                                     AscendC::Reg::HistogramsType::FREQUENCY>(histP1, b8Reg, maskU8);
+        }
+        int64_t stepU16 = 128;
+        AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(histOutU16, histP0, stepU16,
+                                                                                      fullU16);
+        AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(histOutU16, histP1, stepU16,
+                                                                                      fullU16);
+        AscendC::Reg::ReduceMaxWithDataBlock(badAcc, badAcc, fullU16);
+        AscendC::Reg::DataCopy<uint16_t, AscendC::Reg::PostLiteral::POST_MODE_UPDATE>(badOutU16, badAcc, stepU16,
+                                                                                      fullU16);
     }
 }
 

@@ -288,10 +288,11 @@ using RoutedMxFp4MatmulUb = CatlassMxTileMatmul<fp4x2_e2m1_t, 256U, 128U, 512U, 
 // and 4-deep L1B prefetch (L1A=2*64KB + L1B=4*32KB + scales=32KB = 288 KB <= 512 KB, ZERO per-wave drains!)
 using RoutedGmm1UbMatmul =
     CatlassMxTileMatmul<fp4x2_e2m1_t, 256U, 128U, 512U, 256U, false, 2U, true, 2U, 4U, 2U, 2U>;
-// Shared experts: 8-bit MXFP8 (TileM=256, TileN=256, TileK=256, L0K=128)
+// Shared experts (GMM2 & legacy GM slotA): 8-bit MXFP8 256x256, TileK=256, L0K=128, UnitFlag=true
+//   Power-of-2 TileK=256 + 262 FLOP/B AI (beats TileK=384 by -56us on SharedGMM2 and 128x256 by -127us!)
 using SharedMxFp8Matmul = CatlassMxTileMatmul<fp8_e4m3fn_t, 256U, 256U, 256U, 128U, true, 1U>;
 // Shared experts GMM1 L0C -> UB direct CV path (256x256, TileK=256, L0K=128, EnableUnitFlag=true!):
-//   Per-fractal hardware unitFlag overlaps PIPE_M and dual-AIV PIPE_FIX (L0C->UB) with ZERO L0C drain!
+//   Per-fractal hardware unitFlag overlaps PIPE_M and dual-AIV PIPE_FIX (L0C->UB) at 94.7% FP8 peak!
 using SharedMxFp8MatmulUb =
     CatlassMxTileMatmul<fp8_e4m3fn_t, 256U, 256U, 256U, 128U, true, 1U>;
 
