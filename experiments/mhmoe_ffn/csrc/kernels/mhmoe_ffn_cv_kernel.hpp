@@ -2755,16 +2755,85 @@ private:
         globalOffGm.SetGlobalBuffer(offsetsGm);
         AscendC::DataCopyPadExtParams<int32_t> kPadZero{false, 0, 0, 0};
 
+        // 8-group parallel blocked scan in-place over tblUb[totalAivs_ * cE]:
+        // Cuts PIPE_V barriers 8x (192 -> 24 per chunk) and fuses group offset + global offset in ONE pass!
         if (tableElems <= 12288U && E <= 1024U) {
+            const bool useGrp8 = ((E & 7U) == 0U) && (E <= 256U) && (totalAivs_ >= 16U);
             AscendC::LocalTensor<int32_t> tblUb(AscendC::TPosition::VECCALC, ubBase, tableElems);
             AscendC::LocalTensor<int32_t> expCntUb(AscendC::TPosition::VECOUT, ubBase + 49152U, E);
-            AscendC::LocalTensor<int32_t> tmpRowUb(AscendC::TPosition::VECCALC, ubBase + 53248U, E);
-            AscendC::LocalTensor<int32_t> expOffUb(AscendC::TPosition::VECOUT, ubBase + 57344U, E + 1U);
+            AscendC::LocalTensor<int32_t> tmpRowUb(AscendC::TPosition::VECCALC, ubBase + 53248U,
+                                                   useGrp8 ? (8U * E) : E);
+            AscendC::LocalTensor<int32_t> expOffUb(AscendC::TPosition::VECOUT,
+                                                   useGrp8 ? (ubBase + 61440U) : (ubBase + 57344U), E + 1U);
 
             AscendC::DataCopyExtParams tblParams{1, static_cast<uint32_t>(tableElems * sizeof(int32_t)), 0, 0, 0};
             AscendC::DataCopyPad(tblUb, allCntGm, tblParams, kPadZero);
 
-            if ((E & 7U) == 0U) {
+            if (useGrp8) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+                uint32_t gBeg[8], gSz[8];
+                const uint32_t baseSz = totalAivs_ >> 3U;
+                const uint32_t extra = totalAivs_ & 7U;
+                const uint32_t maxSz = baseSz + (extra > 0U ? 1U : 0U);
+                for (uint32_t g = 0U; g < 8U; ++g) {
+                    gSz[g] = baseSz + (g < extra ? 1U : 0U);
+                    gBeg[g] = g * baseSz + (g < extra ? g : extra);
+                }
+                for (uint32_t r = 1U; r < maxSz; ++r) {
+                    for (uint32_t g = 0U; g < 8U; ++g) {
+                        if (r < gSz[g]) {
+                            const uint32_t cur = (gBeg[g] + r) * E;
+                            AscendC::Add(tblUb[cur], tblUb[cur], tblUb[cur - E], E);
+                        }
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                AscendC::Duplicate(tmpRowUb[0], static_cast<int32_t>(0), E);
+                AscendC::PipeBarrier<PIPE_V>();
+                for (uint32_t g = 0U; g < 8U; ++g) {
+                    const uint32_t lastRow = (gBeg[g] + gSz[g] - 1U) * E;
+                    if (g + 1U < 8U) {
+                        AscendC::Add(tmpRowUb[(g + 1U) * E], tmpRowUb[g * E], tblUb[lastRow], E);
+                    } else {
+                        AscendC::Add(expCntUb, tmpRowUb[g * E], tblUb[lastRow], E);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
+                __ubuf__ int32_t* eCntPtr = reinterpret_cast<__ubuf__ int32_t*>(expCntUb.GetPhyAddr());
+                __ubuf__ int32_t* eOffPtr = reinterpret_cast<__ubuf__ int32_t*>(expOffUb.GetPhyAddr());
+                int32_t globalAcc = 0;
+                for (uint32_t e = 0U; e < E; ++e) {
+                    eOffPtr[e] = globalAcc;
+                    globalAcc += eCntPtr[e];
+                }
+                eOffPtr[E] = globalAcc;
+                AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
+                for (uint32_t g = 0U; g < 8U; ++g) {
+                    AscendC::Add(tmpRowUb[g * E], tmpRowUb[g * E], expOffUb, E);
+                }
+                AscendC::PipeBarrier<PIPE_V>();
+                for (int32_t r = static_cast<int32_t>(maxSz) - 1; r >= 1; --r) {
+                    const uint32_t ru = static_cast<uint32_t>(r);
+                    for (uint32_t g = 0U; g < 8U; ++g) {
+                        if (ru < gSz[g]) {
+                            const uint32_t cur = (gBeg[g] + ru) * E;
+                            AscendC::Add(tblUb[cur], tblUb[cur - E], tmpRowUb[g * E], E);
+                        }
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                }
+                for (uint32_t g = 0U; g < 8U; ++g) {
+                    AscendC::Adds(tblUb[gBeg[g] * E], tmpRowUb[g * E], static_cast<int32_t>(0), E);
+                }
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+                AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+                AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+            } else if ((E & 7U) == 0U) {
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
                 AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
                 AscendC::Duplicate(expCntUb, static_cast<int32_t>(0), E);
@@ -2834,12 +2903,21 @@ private:
         if (chunkE >= 16U) {
             AscendC::LocalTensor<int32_t> tblUb(AscendC::TPosition::VECCALC, ubBase, totalAivs_ * chunkE);
             AscendC::LocalTensor<int32_t> expCntUb(AscendC::TPosition::VECOUT, ubBase + 49152U, chunkE);
-            AscendC::LocalTensor<int32_t> tmpRowUb(AscendC::TPosition::VECCALC, ubBase + 53248U, chunkE);
-            AscendC::LocalTensor<int32_t> expOffUb(AscendC::TPosition::VECOUT, ubBase + 57344U, chunkE + 1U);
+            AscendC::LocalTensor<int32_t> grpOffUb(AscendC::TPosition::VECCALC, ubBase + 53248U, 8U * chunkE);
+            AscendC::LocalTensor<int32_t> expOffUb(AscendC::TPosition::VECOUT, ubBase + 61440U, chunkE + 1U);
             __ubuf__ int32_t* tblPtr = reinterpret_cast<__ubuf__ int32_t*>(tblUb.GetPhyAddr());
             __ubuf__ int32_t* eCntPtr = reinterpret_cast<__ubuf__ int32_t*>(expCntUb.GetPhyAddr());
             __ubuf__ int32_t* eOffPtr = reinterpret_cast<__ubuf__ int32_t*>(expOffUb.GetPhyAddr());
             int32_t globalAcc = 0;
+
+            uint32_t gBeg[8], gSz[8];
+            const uint32_t baseSz = totalAivs_ >> 3U;
+            const uint32_t extra = totalAivs_ & 7U;
+            const uint32_t maxSz = baseSz + (extra > 0U ? 1U : 0U);
+            for (uint32_t g = 0U; g < 8U; ++g) {
+                gSz[g] = baseSz + (g < extra ? 1U : 0U);
+                gBeg[g] = g * baseSz + (g < extra ? g : extra);
+            }
 
             for (uint32_t eBase = 0U; eBase < E; eBase += chunkE) {
                 const uint32_t cE = (eBase + chunkE <= E) ? chunkE : (E - eBase);
@@ -2850,18 +2928,71 @@ private:
                     static_cast<uint32_t>((E - cE) * sizeof(int32_t)), 0U, 0U};
                 AscendC::DataCopyPad(tblUb, allCntGm[eBase], loadP, kPadZero);
 
-                if ((cE & 7U) == 0U) {
+                if ((cE & 7U) == 0U && totalAivs_ >= 16U) {
+                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+                    for (uint32_t r = 1U; r < maxSz; ++r) {
+                        for (uint32_t g = 0U; g < 8U; ++g) {
+                            if (r < gSz[g]) {
+                                const uint32_t cur = (gBeg[g] + r) * cE;
+                                AscendC::Add(tblUb[cur], tblUb[cur], tblUb[cur - cE], cE);
+                            }
+                        }
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    AscendC::Duplicate(grpOffUb[0], static_cast<int32_t>(0), cE);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (uint32_t g = 0U; g < 8U; ++g) {
+                        const uint32_t lastRow = (gBeg[g] + gSz[g] - 1U) * cE;
+                        if (g + 1U < 8U) {
+                            AscendC::Add(grpOffUb[(g + 1U) * cE], grpOffUb[g * cE], tblUb[lastRow], cE);
+                        } else {
+                            AscendC::Add(expCntUb, grpOffUb[g * cE], tblUb[lastRow], cE);
+                        }
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
+                    for (uint32_t e = 0U; e < cE; ++e) {
+                        eOffPtr[e] = globalAcc;
+                        globalAcc += eCntPtr[e];
+                    }
+                    if (isLast) eOffPtr[cE] = globalAcc;
+                    AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
+                    for (uint32_t g = 0U; g < 8U; ++g) {
+                        AscendC::Add(grpOffUb[g * cE], grpOffUb[g * cE], expOffUb, cE);
+                    }
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (int32_t r = static_cast<int32_t>(maxSz) - 1; r >= 1; --r) {
+                        const uint32_t ru = static_cast<uint32_t>(r);
+                        for (uint32_t g = 0U; g < 8U; ++g) {
+                            if (ru < gSz[g]) {
+                                const uint32_t cur = (gBeg[g] + ru) * cE;
+                                AscendC::Add(tblUb[cur], tblUb[cur - cE], grpOffUb[g * cE], cE);
+                            }
+                        }
+                        AscendC::PipeBarrier<PIPE_V>();
+                    }
+                    for (uint32_t g = 0U; g < 8U; ++g) {
+                        AscendC::Adds(tblUb[gBeg[g] * cE], grpOffUb[g * cE], static_cast<int32_t>(0), cE);
+                    }
+                    AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+                    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+                } else if ((cE & 7U) == 0U) {
                     AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
                     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
                     AscendC::Duplicate(expCntUb, static_cast<int32_t>(0), cE);
                     AscendC::PipeBarrier<PIPE_V>();
                     for (uint32_t a = 0U; a < totalAivs_; ++a) {
                         const uint32_t rowOff = a * cE;
-                        AscendC::Adds(tmpRowUb, tblUb[rowOff], static_cast<int32_t>(0), cE);
+                        AscendC::Adds(grpOffUb, tblUb[rowOff], static_cast<int32_t>(0), cE);
                         AscendC::PipeBarrier<PIPE_V>();
                         AscendC::Adds(tblUb[rowOff], expCntUb, static_cast<int32_t>(0), cE);
                         AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::Add(expCntUb, expCntUb, tmpRowUb, cE);
+                        AscendC::Add(expCntUb, expCntUb, grpOffUb, cE);
                         AscendC::PipeBarrier<PIPE_V>();
                     }
                     AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
@@ -3200,7 +3331,7 @@ private:
     }
 
     // -------------------------------------------------------------------------
-    // AIC: Direct L0C -> UB (256x256, TileK=384, UnitFlag=true, 128KB UB!) Shared GMM1
+    // AIC: Direct L0C -> UB (256x256, TileK=256, UnitFlag=true, 128KB UB!) Shared GMM1
     //      Eliminates ALL 640 MB offSharedGmm1Out HBM traffic, keeps 262 FLOP/B arithmetic intensity,
     //      and places sIdx inside mIdx so S=2 shared experts reuse sharedXFp8 10x in L2 cache!
     // -------------------------------------------------------------------------
@@ -3255,16 +3386,16 @@ private:
 
     // -------------------------------------------------------------------------
     // AIV Helper: Consume ONE (gate, up) 128x256 pair directly from UB[64..128KB) & [160..224KB)
-    //             using micro-scratch UB[45056..63488) (kSubRows=16) or ShActTail UB[0..34816) (kSubRows=32)
-    //             and events 2, 3, 6 (100% disjoint from InitRouting!)
+    //             Overwrites shGateUb in-place with BF16 act -> frees 8 KB UB and unlocks kSubRows=64 (2x64 vs 8x16)!
+    //             Uses UB[45056..64512) (19 KB) and events 2, 6 (100% disjoint from InitRouting!)
     // -------------------------------------------------------------------------
     template <uint32_t kSubRows>
     __aicore__ inline void ConsumeSharedPairFromUb(
         uint32_t pairTask, uint32_t nPairs, uint32_t S, uint32_t shM, uint32_t SI,
-        uint32_t scaleColsSI, uint32_t& shSubIter, AscendC::GlobalTensor<int8_t>& shDstData,
+        uint32_t scaleColsSI, AscendC::GlobalTensor<int8_t>& shDstData,
         AscendC::GlobalTensor<int8_t>& shDstScale, __ubuf__ half* gateUbPtr, __ubuf__ half* upUbPtr,
-        __ubuf__ bfloat16_t* shActPtr, AscendC::LocalTensor<int8_t>& shQUb0, AscendC::LocalTensor<int8_t>& shQUb1,
-        __ubuf__ uint16_t* shMaxExpPtr, __ubuf__ uint16_t* shRecipPtr, AscendC::LocalTensor<int8_t>& shScaleAllUb)
+        AscendC::LocalTensor<int8_t>& shQUb, __ubuf__ uint16_t* shMaxExpPtr,
+        __ubuf__ uint16_t* shRecipPtr, AscendC::LocalTensor<int8_t>& shScaleAllUb)
     {
         constexpr uint32_t kShUbM = 256U;
         constexpr uint32_t kShUbW = 256U;
@@ -3289,28 +3420,28 @@ private:
         }
 
         __ubuf__ int8_t* scaleAllPtr = reinterpret_cast<__ubuf__ int8_t*>(shScaleAllUb.GetPhyAddr());
+        __ubuf__ int8_t* shQPtr = reinterpret_cast<__ubuf__ int8_t*>(shQUb.GetPhyAddr());
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(6);
-        for (uint32_t rOff = 0U; rOff < myRowCount; rOff += kSubRows, ++shSubIter) {
+        for (uint32_t rOff = 0U; rOff < myRowCount; rOff += kSubRows) {
             const uint32_t subR = (rOff + kSubRows <= myRowCount) ? kSubRows : (myRowCount - rOff);
-            const uint32_t spEv = shSubIter & 1U;
-            const uint32_t ev = 2U + spEv;
-            auto& qU = (spEv == 0U) ? shQUb0 : shQUb1;
+            __ubuf__ half* gateSubPtr = gateUbPtr + rOff * kShUbW;
+            __ubuf__ half* upSubPtr = upUbPtr + rOff * kShUbW;
+            __ubuf__ bfloat16_t* actSubPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(gateSubPtr);
 
-            RunSwiGlu7Fp16AndMaxExpDeintlv(gateUbPtr + rOff * kShUbW, upUbPtr + rOff * kShUbW, shActPtr, shMaxExpPtr,
-                                           subR, kShUbW, kShUbW);
+            // In-place SwiGLU7 over gateSubPtr (100% hazard-free!) overlaps previous sub-tile's 16KB MTE3 store!
+            RunSwiGlu7Fp16AndMaxExpDeintlv(gateSubPtr, upSubPtr, actSubPtr, shMaxExpPtr, subR, kShUbW, kShUbW);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
+            QuantizeDeintlvUbFromMaxExp<fp8_e4m3fn_t>(actSubPtr, shMaxExpPtr, shRecipPtr, shQPtr,
+                                                      scaleAllPtr + rOff * 8U, subR * kShUbW);
             if (rOff + kSubRows >= myRowCount) {
                 AscendC::CrossCoreSetFlag<kIntraBlockMode, PIPE_V>(kFlagSlotAFreeBase + 0U);
             }
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev);
-            QuantizeDeintlvUbFromMaxExp<fp8_e4m3fn_t>(shActPtr, shMaxExpPtr, shRecipPtr,
-                                                      reinterpret_cast<__ubuf__ int8_t*>(qU.GetPhyAddr()),
-                                                      scaleAllPtr + rOff * 8U, subR * kShUbW);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(2);
 
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev);
-            StoreQuantSliceToGm<fp8_e4m3fn_t>(shDstData, qU, subR, globalRowStart + rOff, colStart, SI, kShUbW);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(2);
+            StoreQuantSliceToGm<fp8_e4m3fn_t>(shDstData, shQUb, subR, globalRowStart + rOff, colStart, SI, kShUbW);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
         }
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(6);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(6);
@@ -3326,31 +3457,38 @@ private:
     //     tiles of each expert e adjacent in time (100% L2 weight broadcast reuse)!
     //   - 64B-aligned per-AIC header & body slices -> ZERO false sharing across 32 concurrent AIVs!
     // -------------------------------------------------------------------------
-    template <typename CntPtr, typename OffPtr, typename TaskPtr>
-    __aicore__ inline void EmitMyStage2SubRange(CntPtr cntPtr, OffPtr offPtr, TaskPtr myTasksBuf, uint32_t& myCnt,
+    template <typename OffPtr, typename TaskPtr>
+    __aicore__ inline void EmitMyStage2SubRange(OffPtr offPtr, TaskPtr myTasksBuf, uint32_t& myCnt,
                                                 uint32_t& rrFwd, uint32_t& rrRev, uint32_t BM, uint32_t B,
                                                 uint32_t stride, bool wpMode, uint32_t eBeg, uint32_t eEnd) const
     {
         if (eBeg >= eEnd) return;
         const uint32_t me = aicId_;
+        uint32_t curOff = static_cast<uint32_t>(offPtr[eBeg]);
         if (wpMode) {
             const uint32_t pairSpan = 2U * BM;
+            const bool pow2Span = (pairSpan == 512U);
+            const bool pow2B = (B > 0U) && ((B & (B - 1U)) == 0U);
+            const uint32_t bMask = B - 1U;
             const uint32_t numExp = eEnd - eBeg;
             for (uint32_t e = eBeg; e < eEnd; ++e) {
-                const uint32_t eRows = static_cast<uint32_t>(cntPtr[e]);
+                const uint32_t nextOff = static_cast<uint32_t>(offPtr[e + 1U]);
+                const uint32_t eRows = nextOff - curOff;
+                const uint32_t eStart = curOff;
+                curOff = nextOff;
                 if (eRows == 0U) continue;
-                const uint32_t eStart = static_cast<uint32_t>(offPtr[e]);
-                const uint32_t fullPairs = eRows / pairSpan;
-                const uint32_t rem = eRows - fullPairs * pairSpan;
+                const uint32_t fullPairs = pow2Span ? (eRows >> 9U) : (eRows / pairSpan);
+                const uint32_t rem = pow2Span ? (eRows & 511U) : (eRows - fullPairs * pairSpan);
                 const uint32_t nPairs = fullPairs + ((rem > BM) ? 1U : 0U);
                 if (nPairs > 0U) {
                     // Group 2 consecutive wave-pairs of expert e onto the SAME AIC:
                     // Pins W2 (168 KB) in L1 across 2 wave-pairs while keeping RANDOM routing skew minimal!
-                    const uint32_t grpSize = (numExp >= 2U * B && nPairs >= 4U) ? 2U : 1U;
-                    const uint32_t nChunks = (nPairs + grpSize - 1U) / grpSize;
+                    const bool grp2 = (numExp >= 2U * B && nPairs >= 4U);
+                    const uint32_t grpSize = grp2 ? 2U : 1U;
+                    const uint32_t nChunks = grp2 ? ((nPairs + 1U) >> 1U) : nPairs;
                     uint32_t c = (me >= rrFwd) ? (me - rrFwd) : (me + B - rrFwd);
                     for (; c < nChunks; c += B) {
-                        const uint32_t kBeg = c * grpSize;
+                        const uint32_t kBeg = grp2 ? (c << 1U) : c;
                         const uint32_t kEnd = (kBeg + grpSize <= nPairs) ? (kBeg + grpSize) : nPairs;
                         for (uint32_t k = kBeg; k < kEnd; ++k) {
                             if (myCnt < stride) {
@@ -3358,47 +3496,52 @@ private:
                                 const uint32_t w0 = (e & 0x7FFFU) | (1U << 15U) | (((BM - 1U) & 0xFFU) << 16U) |
                                                     (((r1 - 1U) & 0xFFU) << 24U);
                                 myTasksBuf[myCnt * 2U + 0U] = w0;
-                                myTasksBuf[myCnt * 2U + 1U] = eStart + k * pairSpan;
+                                myTasksBuf[myCnt * 2U + 1U] = eStart + (pow2Span ? (k << 9U) : (k * pairSpan));
                                 ++myCnt;
                             }
                         }
                     }
-                    rrFwd = (rrFwd + nChunks) % B;
+                    rrFwd = pow2B ? ((rrFwd + nChunks) & bMask) : ((rrFwd + nChunks) % B);
                 }
                 if (rem > 0U && rem <= BM) {
                     if (rrRev == me && myCnt < stride) {
                         const uint32_t w0 = (e & 0x7FFFU) | (((rem - 1U) & 0xFFU) << 16U);
                         myTasksBuf[myCnt * 2U + 0U] = w0;
-                        myTasksBuf[myCnt * 2U + 1U] = eStart + fullPairs * pairSpan;
+                        myTasksBuf[myCnt * 2U + 1U] = eStart + (pow2Span ? (fullPairs << 9U) : (fullPairs * pairSpan));
                         ++myCnt;
                     }
                     rrRev = (rrRev == 0U) ? (B - 1U) : (rrRev - 1U);
                 }
             }
         } else {
+            const bool pow2Bm = (BM == 256U);
+            const bool pow2B = (B > 0U) && ((B & (B - 1U)) == 0U);
+            const uint32_t bMask = B - 1U;
             for (uint32_t e = eBeg; e < eEnd; ++e) {
-                const uint32_t eRows = static_cast<uint32_t>(cntPtr[e]);
+                const uint32_t nextOff = static_cast<uint32_t>(offPtr[e + 1U]);
+                const uint32_t eRows = nextOff - curOff;
+                const uint32_t eStart = curOff;
+                curOff = nextOff;
                 if (eRows == 0U) continue;
-                const uint32_t eStart = static_cast<uint32_t>(offPtr[e]);
-                const uint32_t fullWaves = eRows / BM;
-                const uint32_t rem = eRows - fullWaves * BM;
+                const uint32_t fullWaves = pow2Bm ? (eRows >> 8U) : (eRows / BM);
+                const uint32_t rem = pow2Bm ? (eRows & 255U) : (eRows - fullWaves * BM);
                 if (fullWaves > 0U) {
                     uint32_t k = (me >= rrFwd) ? (me - rrFwd) : (me + B - rrFwd);
                     for (; k < fullWaves; k += B) {
                         if (myCnt < stride) {
                             const uint32_t w0 = (e & 0x7FFFU) | (((BM - 1U) & 0xFFU) << 16U);
                             myTasksBuf[myCnt * 2U + 0U] = w0;
-                            myTasksBuf[myCnt * 2U + 1U] = eStart + k * BM;
+                            myTasksBuf[myCnt * 2U + 1U] = eStart + (pow2Bm ? (k << 8U) : (k * BM));
                             ++myCnt;
                         }
                     }
-                    rrFwd = (rrFwd + fullWaves) % B;
+                    rrFwd = pow2B ? ((rrFwd + fullWaves) & bMask) : ((rrFwd + fullWaves) % B);
                 }
                 if (rem > 0U) {
                     if (rrRev == me && myCnt < stride) {
                         const uint32_t w0 = (e & 0x7FFFU) | (((rem - 1U) & 0xFFU) << 16U);
                         myTasksBuf[myCnt * 2U + 0U] = w0;
-                        myTasksBuf[myCnt * 2U + 1U] = eStart + fullWaves * BM;
+                        myTasksBuf[myCnt * 2U + 1U] = eStart + (pow2Bm ? (fullWaves << 8U) : (fullWaves * BM));
                         ++myCnt;
                     }
                     rrRev = (rrRev == 0U) ? (B - 1U) : (rrRev - 1U);
@@ -3407,8 +3550,8 @@ private:
         }
     }
 
-    template <typename CntPtr, typename OffPtr, typename PhasePtr, typename TaskPtr>
-    __aicore__ inline uint32_t FillMyStage2ScheduleBuf(CntPtr cntPtr, OffPtr offPtr, PhasePtr myPhaseEnd,
+    template <typename OffPtr, typename PhasePtr, typename TaskPtr>
+    __aicore__ inline uint32_t FillMyStage2ScheduleBuf(OffPtr offPtr, PhasePtr myPhaseEnd,
                                                        TaskPtr myTasksBuf, bool enableEarlyUnp, uint32_t eReady1,
                                                        uint32_t eChk1, bool hasChk2, uint32_t eReady2,
                                                        uint32_t eChk2) const
@@ -3423,28 +3566,28 @@ private:
         uint32_t rrRev = (B > 0U) ? (B - 1U) : 0U;
 
         if (!enableEarlyUnp) {
-            EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, 0U, E);
+            EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, 0U, E);
             myPhaseEnd[0] = myCnt;
             myPhaseEnd[1] = myCnt;
             myPhaseEnd[2] = myCnt;
         } else {
             const uint32_t r1 = (eReady1 < eChk1) ? eReady1 : eChk1;
-            EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, 0U, r1);
-            EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, r1, eChk1);
+            EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, 0U, r1);
+            EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, r1, eChk1);
             myPhaseEnd[0] = myCnt;
             rrFwd = 0U;
             rrRev = (B > 0U) ? (B - 1U) : 0U;
             if (hasChk2) {
                 const uint32_t r2 = (eReady2 > eChk1 && eReady2 < eChk2) ? eReady2 : eChk2;
-                EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk1, r2);
-                EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, r2, eChk2);
+                EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk1, r2);
+                EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, r2, eChk2);
                 myPhaseEnd[1] = myCnt;
                 rrFwd = 0U;
                 rrRev = (B > 0U) ? (B - 1U) : 0U;
-                EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk2, E);
+                EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk2, E);
                 myPhaseEnd[2] = myCnt;
             } else {
-                EmitMyStage2SubRange(cntPtr, offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk1, E);
+                EmitMyStage2SubRange(offPtr, myTasksBuf, myCnt, rrFwd, rrRev, BM, B, stride, wpMode, eChk1, E);
                 myPhaseEnd[1] = myCnt;
                 myPhaseEnd[2] = myCnt;
             }
@@ -3461,21 +3604,17 @@ private:
         const uint32_t stride = t_.stage2SchedStride;
         const uint64_t headerBytes = AlignUpU64(static_cast<uint64_t>(B) * 64ULL, kAlign512);
         const uint32_t myBodyBytes = AlignUpU32(stride * 2U * sizeof(uint32_t), 64U);
-        const uint32_t cntBytes = AlignUpU32(E * sizeof(int32_t), 64U);
         const uint32_t offBytes = AlignUpU32((E + 1U) * sizeof(int32_t), 64U);
 
-        if (64U + myBodyBytes + cntBytes + offBytes <= ubMaxBytes) {
+        if (64U + myBodyBytes + offBytes <= ubMaxBytes) {
             const uint32_t hdrUbOff = ubBase;
             const uint32_t tasksUbOff = hdrUbOff + 64U;
-            const uint32_t cntUbOff = tasksUbOff + myBodyBytes;
-            const uint32_t offUbOff = cntUbOff + cntBytes;
+            const uint32_t offUbOff = tasksUbOff + myBodyBytes;
             AscendC::LocalTensor<uint32_t> hdrUb(AscendC::TPosition::VECOUT, hdrUbOff, 16U);
             AscendC::LocalTensor<uint32_t> tasksUb(AscendC::TPosition::VECOUT, tasksUbOff, myBodyBytes / 4U);
-            AscendC::LocalTensor<int32_t> cntUb(AscendC::TPosition::VECIN, cntUbOff, E);
             AscendC::LocalTensor<int32_t> offUb(AscendC::TPosition::VECIN, offUbOff, E + 1U);
 
-            AscendC::GlobalTensor<int32_t> cntGm, offGm;
-            cntGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(WsPtr(t_.offExpertCounts)));
+            AscendC::GlobalTensor<int32_t> offGm;
             offGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(WsPtr(t_.offExpertOffsets)));
             AscendC::GlobalTensor<uint32_t> myHdrGm, myTasksGm;
             myHdrGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(WsPtr(t_.offStage2Sched) + aicId_ * 64ULL));
@@ -3483,9 +3622,7 @@ private:
                 WsPtr(t_.offStage2Sched) + headerBytes + static_cast<uint64_t>(aicId_) * stride * 8ULL));
 
             AscendC::DataCopyPadExtParams<int32_t> kPadZ{false, 0, 0, 0};
-            AscendC::DataCopyExtParams cntP{1, static_cast<uint32_t>(E * sizeof(int32_t)), 0, 0, 0};
             AscendC::DataCopyExtParams offP{1, static_cast<uint32_t>((E + 1U) * sizeof(int32_t)), 0, 0, 0};
-            AscendC::DataCopyPad(cntUb, cntGm, cntP, kPadZ);
             AscendC::DataCopyPad(offUb, offGm, offP, kPadZ);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
@@ -3493,7 +3630,6 @@ private:
             __ubuf__ uint32_t* myPhaseUb = reinterpret_cast<__ubuf__ uint32_t*>(hdrUb.GetPhyAddr());
             __ubuf__ uint32_t* myTasksUb = reinterpret_cast<__ubuf__ uint32_t*>(tasksUb.GetPhyAddr());
             const uint32_t myCnt = FillMyStage2ScheduleBuf(
-                reinterpret_cast<__ubuf__ const int32_t*>(cntUb.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ const int32_t*>(offUb.GetPhyAddr()), myPhaseUb, myTasksUb, enableEarlyUnp,
                 eReady1, eChk1, hasChk2, eReady2, eChk2);
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
@@ -3506,15 +3642,14 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
         } else {
-            __gm__ const int32_t* countsGm = reinterpret_cast<__gm__ const int32_t*>(WsPtr(t_.offExpertCounts));
             __gm__ const int32_t* offsetsGm = reinterpret_cast<__gm__ const int32_t*>(WsPtr(t_.offExpertOffsets));
             __gm__ uint32_t* myPhaseGm = reinterpret_cast<__gm__ uint32_t*>(WsPtr(t_.offStage2Sched) + aicId_ * 64ULL);
             __gm__ uint32_t* myTasksGm = reinterpret_cast<__gm__ uint32_t*>(
                 WsPtr(t_.offStage2Sched) + headerBytes + static_cast<uint64_t>(aicId_) * stride * 8ULL);
             AscendC::DataCacheCleanAndInvalid<int32_t, AscendC::CacheLine::ENTIRE_DATA_CACHE>(
                 AscendC::GlobalTensor<int32_t>());
-            (void)FillMyStage2ScheduleBuf(countsGm, offsetsGm, myPhaseGm, myTasksGm, enableEarlyUnp, eReady1, eChk1,
-                                          hasChk2, eReady2, eChk2);
+            (void)FillMyStage2ScheduleBuf(offsetsGm, myPhaseGm, myTasksGm, enableEarlyUnp, eReady1, eChk1, hasChk2,
+                                          eReady2, eChk2);
             AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::ENTIRE_DATA_CACHE>(
                 AscendC::GlobalTensor<uint32_t>());
         }
@@ -3689,16 +3824,13 @@ private:
             reinterpret_cast<__gm__ uint64_t*>(WsPtr(t_.offSyncFlags))[18U] = AscendC::GetSystemCycle();
         }
 
-        // Step 2: In-place chunked vectorized UB prefix-sum in UB[131KB..225KB) (~8us H=1 / ~24us H=3!)
-        if (aivGlobalId_ == 0U) {
-            RunStep2PrefixSumUb(kInitUbBase, localCountsBase, localOffsetsBase, countsGm, offsetsGm);
-        }
-        SyncAllAivOnly();
-        if (aivGlobalId_ == 0U) {
-            reinterpret_cast<__gm__ uint64_t*>(WsPtr(t_.offSyncFlags))[19U] = AscendC::GetSystemCycle();
-        }
-
-        // Set up co-resident L0C->UB SharedActQ tensors (256x256: gate [64..128KB), up [160..224KB), scratch [45..63KB))
+        // Set up co-resident L0C->UB SharedActQ tensors (in-place act over shGateUb -> kSubRows=64, 4x fewer VF/MTE3!):
+        //   [45056..61440) : 16KB shQUb (64x256 FP8, MTE3 hidden behind next 64-row SwiGLU7!)
+        //   [61440..62464) : 1KB shMaxExpUb (64x8 u16)
+        //   [62464..63488) : 1KB shRecipUb (64x8 u16)
+        //   [63488..64512) : 1KB shScaleAllUb (128x8 E8M0)
+        //   [65536..131072): 64KB AIC L0C->UB shGateUb (overwritten in-place by BF16 act!)
+        //   [163840..229376): 64KB AIC L0C->UB shUpUb
         const uint32_t shM = t_.sharedM;
         const uint32_t SI = t_.sharedInterDim;
         constexpr uint32_t kShUbM = 256U;
@@ -3709,7 +3841,6 @@ private:
         const uint32_t totalPairs = S * mTiles * nPairs;
         const uint32_t scaleColsSI = ScaleColsForDim(SI);
         uint32_t nextPairTask = aicId_;
-        uint32_t shSubIter = 0U;
 
         AscendC::GlobalTensor<int8_t> shDstData;
         shDstData.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(WsPtr(t_.offSharedActFp8)));
@@ -3720,33 +3851,59 @@ private:
 
         AscendC::LocalTensor<half> shGateUb(AscendC::TPosition::VECCALC, 65536U, 128U * kShUbW);
         AscendC::LocalTensor<half> shUpUb(AscendC::TPosition::VECCALC, 163840U, 128U * kShUbW);
-        AscendC::LocalTensor<bfloat16_t> shActUb(AscendC::TPosition::VECCALC, 45056U, 16U * kShUbW);
-        AscendC::LocalTensor<int8_t> shQUb0(AscendC::TPosition::VECOUT, 53248U, 16U * kShUbW);
-        AscendC::LocalTensor<int8_t> shQUb1(AscendC::TPosition::VECOUT, 57344U, 16U * kShUbW);
-        AscendC::LocalTensor<uint16_t> shMaxExpUb(AscendC::TPosition::VECCALC, 61440U, 16U * 8U);
-        AscendC::LocalTensor<uint16_t> shRecipUb(AscendC::TPosition::VECCALC, 61952U, 16U * 8U);
-        AscendC::LocalTensor<int8_t> shScaleAllUb(AscendC::TPosition::VECOUT, 62464U, 128U * 8U);
+        AscendC::LocalTensor<int8_t> shQUb(AscendC::TPosition::VECOUT, 45056U, 64U * kShUbW);
+        AscendC::LocalTensor<uint16_t> shMaxExpUb(AscendC::TPosition::VECCALC, 61440U, 64U * 8U);
+        AscendC::LocalTensor<uint16_t> shRecipUb(AscendC::TPosition::VECCALC, 62464U, 64U * 8U);
+        AscendC::LocalTensor<int8_t> shScaleAllUb(AscendC::TPosition::VECOUT, 63488U, 128U * 8U);
         __ubuf__ half* shGatePtr = reinterpret_cast<__ubuf__ half*>(shGateUb.GetPhyAddr());
         __ubuf__ half* shUpPtr = reinterpret_cast<__ubuf__ half*>(shUpUb.GetPhyAddr());
-        __ubuf__ bfloat16_t* shActPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(shActUb.GetPhyAddr());
         __ubuf__ uint16_t* shMaxExpPtr = reinterpret_cast<__ubuf__ uint16_t*>(shMaxExpUb.GetPhyAddr());
         __ubuf__ uint16_t* shRecipPtr = reinterpret_cast<__ubuf__ uint16_t*>(shRecipUb.GetPhyAddr());
 
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(3);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(6);
 
-        // Immediately drain Pair 0 (ready by end of Step 1+2!) so AIC starts Pair 1 without stalling!
-        if (nextPairTask < totalPairs && myRows > 512U) {
-            ConsumeSharedPairFromUb<16U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shSubIter,
-                                         shDstData, shDstScale, shGatePtr, shUpPtr, shActPtr,
-                                         shQUb0, shQUb1, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+        // Drain Pair 0 RIGHT AFTER Step 1 (t~35us, BEFORE Step 2!) so AIC Pair 1 Fixpipe (t~46us) NEVER stalls!
+        // RunStep2PrefixSumUb only touches UB[0..62.5KB) (< 65536 shGateUb) -> 100% disjoint from AIC Pair 1 L0C->UB!
+        if (nextPairTask < totalPairs) {
+            ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shDstData, shDstScale,
+                                         shGatePtr, shUpPtr, shQUb, shMaxExpPtr, shRecipPtr, shScaleAllUb);
             nextPairTask += t_.blockDim;
         }
 
-        // Step 3: InitRouting in UB[0..43KB) + [224..256KB) (SIMT LDS [0..5.4KB) < 8KB, [128..160KB) quarantined!)
-        const bool useSimtScatter = (D == 256U) && (scaleColsD == 8U) && (E <= 1536U);
-        AscendC::LocalTensor<int32_t> myOffUb(AscendC::TPosition::VECCALC, useSimtScatter ? 34816U : 243712U, E);
+        // Step 2: 8-group parallel vectorized UB prefix-sum in UB[0..62.5KB) on AIV 0 (~10us, overlaps AIC Pair 1!)
+        // PIPE_ALL before RunStep2PrefixSumUb is MANDATORY: WaitFlag<MTE3_V> only stalls PIPE_V, NOT PIPE_MTE2,
+        // and tblUb [0..49152) overlaps shQUb [45056..61440) when tableElems > 12288!
+        if (aivGlobalId_ == 0U) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(6);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            RunStep2PrefixSumUb(kInitUbBase, localCountsBase, localOffsetsBase, countsGm, offsetsGm);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(2);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(6);
+        }
+        SyncAllAivOnly();
+        if (aivGlobalId_ == 0U) {
+            reinterpret_cast<__gm__ uint64_t*>(WsPtr(t_.offSyncFlags))[19U] = AscendC::GetSystemCycle();
+        }
+
+        // Immediately drain Pair 1 (finished during Step 2!) & build Stage 2 schedule BEFORE Step 3 -> 0us tail!
+        const bool earlyStage1Overlap = (t_.mTotal >= totalAivs_ * 512U);
+        if (nextPairTask < totalPairs && earlyStage1Overlap) {
+            ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shDstData, shDstScale,
+                                         shGatePtr, shUpPtr, shQUb, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+            nextPairTask += t_.blockDim;
+        }
+        bool schedBuilt = false;
+        if (subBlockIdx_ == 0U && earlyStage1Overlap) {
+            BuildMyStage2ScheduleAtUb(0U, 45056U, enableEarlyUnp, eReady1, eChk1, hasChk2, eReady2, eChk2);
+            schedBuilt = true;
+        }
+
+        // Step 3: InitRouting in UB[0..45KB) + [229..253KB) (SIMT LDS [0..5.75KB) < 8KB, [128..160KB) quarantined!)
+        const bool useSimtScatter = (D == 256U) && (scaleColsD == 8U) && (E <= 1280U);
+        AscendC::LocalTensor<int32_t> myOffUb(AscendC::TPosition::VECCALC, useSimtScatter ? 39936U : 243712U, E);
         AscendC::GlobalTensor<int32_t> myLocalOffGm;
         myLocalOffGm.SetGlobalBuffer(localOffsetsBase + static_cast<uint64_t>(aivGlobalId_) * E);
         AscendC::DataCopyExtParams offInParams{1, static_cast<uint32_t>(E * sizeof(int32_t)), 0, 0, 0};
@@ -3792,46 +3949,27 @@ private:
             (nextPairTask < totalPairs) ? ((totalPairs - 1U - nextPairTask) / t_.blockDim + 1U) : 0U;
 
         if (useSimtScatter) {
-            // Double-buffered 24-token SIMT scatter inside default UB[0..8192) LDS aperture (ZERO V_S stalls!):
-            //   Slot 0 [0..4096)    : qOut0 [0..3072) + sRaw0 [3072..3328) + pRows0 [3328..4096)
-            //   Slot 1 [4096..8192) : qOut1 [4096..7168) + sRaw1 [7168..7424) + pRows1 [7424..8192)
-            //   [8192..32768)       : inUb0/inUb1 (ping-pong 24x256 BF16 = 2x12KB)
-            //   [32768..34816)      : simtMaxExpUb & simtRecipUb
-            //   [34816..40960)      : myOffUb (supports E <= 1536, strictly < 45056 SharedActQ scratch!)
-            //   [229376..249216)    : batchIdsUb, batchWtsUb, stInv/stWt/stRow[0..2] (kSimtRBatch=96, < 248KB VF stack!)
-            constexpr uint32_t kSimtSub = 24U;
+            // Full 32-warp (kSimtSub=32, 100% warp occupancy!) SIMT scatter inside default UB[0..8192) LDS aperture:
+            //   [0..4096)       : qOutSimtUb (32x128B FP4, PIPE_V only -> single-buffered!)
+            //   [4096..4352)    : sRawSimtUb (32x8B E8M0, PIPE_V only -> single-buffered!)
+            //   [4352..5888)    : scatterPRowsUb0/1 (2x768B ping-pong -> ZERO V_S stalls!)
+            //   [6144..38912)   : inUb0/inUb1 (ping-pong 32x256 BF16 = 2x16KB)
+            //   [38912..39936)  : simtMaxExpUb (512B) & simtRecipUb (512B)
+            //   [39936..45056)  : myOffUb (supports E <= 1280, strictly < 45056 SharedActQ scratch!)
+            //   [229376..249216): metadata buffers (double-buffered for bank-pure heads -> ZERO MTE2_S/MTE3_S stalls!)
+            constexpr uint32_t kSimtSub = 32U;
             constexpr uint32_t kSimtRBatch = 96U;
-            AscendC::LocalTensor<int8_t> qOutSimtUb0(AscendC::TPosition::VECOUT, 0U, kSimtSub * 128U);
-            AscendC::LocalTensor<int8_t> sRawSimtUb0(AscendC::TPosition::VECOUT, 3072U, kSimtSub * 8U);
-            AscendC::LocalTensor<int32_t> scatterPRowsUb0(AscendC::TPosition::VECCALC, 3328U, kSimtSub * k);
-            AscendC::LocalTensor<int8_t> qOutSimtUb1(AscendC::TPosition::VECOUT, 4096U, kSimtSub * 128U);
-            AscendC::LocalTensor<int8_t> sRawSimtUb1(AscendC::TPosition::VECOUT, 7168U, kSimtSub * 8U);
-            AscendC::LocalTensor<int32_t> scatterPRowsUb1(AscendC::TPosition::VECCALC, 7424U, kSimtSub * k);
-            AscendC::LocalTensor<bfloat16_t> inUb0(AscendC::TPosition::VECIN, 8192U, kSimtSub * 256U);
-            AscendC::LocalTensor<bfloat16_t> inUb1(AscendC::TPosition::VECIN, 20480U, kSimtSub * 256U);
-            AscendC::LocalTensor<uint16_t> simtMaxExpUb(AscendC::TPosition::VECCALC, 32768U, kSimtSub * 8U);
-            AscendC::LocalTensor<uint16_t> simtRecipUb(AscendC::TPosition::VECCALC, 33792U, kSimtSub * 8U);
-            AscendC::LocalTensor<int32_t> batchIdsUb(AscendC::TPosition::VECIN, 229376U, kSimtRBatch * k);
-            AscendC::LocalTensor<float> batchWtsUb(AscendC::TPosition::VECIN, 231680U, kSimtRBatch * k);
-            AscendC::LocalTensor<int32_t> stInvUb[3] = {
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 233984U, kSimtRBatch * k),
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 236288U, kSimtRBatch * k),
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 238592U, kSimtRBatch * k)};
-            AscendC::LocalTensor<float> stWtUb[3] = {
-                AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 240896U, kSimtRBatch * k),
-                AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 243200U, kSimtRBatch * k),
-                AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 245504U, kSimtRBatch * k)};
-            AscendC::LocalTensor<int32_t> stRowUb[3] = {
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 247808U, kSimtRBatch),
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 248320U, kSimtRBatch),
-                AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 248832U, kSimtRBatch)};
+            AscendC::LocalTensor<int8_t> qOutSimtUb(AscendC::TPosition::VECOUT, 0U, kSimtSub * 128U);
+            AscendC::LocalTensor<int8_t> sRawSimtUb(AscendC::TPosition::VECOUT, 4096U, kSimtSub * 8U);
+            AscendC::LocalTensor<int32_t> scatterPRowsUb0(AscendC::TPosition::VECCALC, 4352U, kSimtSub * k);
+            AscendC::LocalTensor<int32_t> scatterPRowsUb1(AscendC::TPosition::VECCALC, 5120U, kSimtSub * k);
+            AscendC::LocalTensor<bfloat16_t> inUb0(AscendC::TPosition::VECIN, 6144U, kSimtSub * 256U);
+            AscendC::LocalTensor<bfloat16_t> inUb1(AscendC::TPosition::VECIN, 22528U, kSimtSub * 256U);
+            AscendC::LocalTensor<uint16_t> simtMaxExpUb(AscendC::TPosition::VECCALC, 38912U, kSimtSub * 8U);
+            AscendC::LocalTensor<uint16_t> simtRecipUb(AscendC::TPosition::VECCALC, 39424U, kSimtSub * 8U);
 
-            __ubuf__ int8_t* qOutSimtPtr[2] = {
-                reinterpret_cast<__ubuf__ int8_t*>(qOutSimtUb0.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int8_t*>(qOutSimtUb1.GetPhyAddr())};
-            __ubuf__ int8_t* sRawSimtPtr[2] = {
-                reinterpret_cast<__ubuf__ int8_t*>(sRawSimtUb0.GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int8_t*>(sRawSimtUb1.GetPhyAddr())};
+            __ubuf__ int8_t* qOutSimtPtr = reinterpret_cast<__ubuf__ int8_t*>(qOutSimtUb.GetPhyAddr());
+            __ubuf__ int8_t* sRawSimtPtr = reinterpret_cast<__ubuf__ int8_t*>(sRawSimtUb.GetPhyAddr());
             __ubuf__ int32_t* scatterPRowsPtr[2] = {
                 reinterpret_cast<__ubuf__ int32_t*>(scatterPRowsUb0.GetPhyAddr()),
                 reinterpret_cast<__ubuf__ int32_t*>(scatterPRowsUb1.GetPhyAddr())};
@@ -3840,20 +3978,6 @@ private:
                 reinterpret_cast<__ubuf__ uint64_t*>(scatterPRowsPtr[1])};
             __ubuf__ uint16_t* simtMaxExpPtr = reinterpret_cast<__ubuf__ uint16_t*>(simtMaxExpUb.GetPhyAddr());
             __ubuf__ uint16_t* simtRecipPtr = reinterpret_cast<__ubuf__ uint16_t*>(simtRecipUb.GetPhyAddr());
-            __ubuf__ const uint64_t* bIds64 = reinterpret_cast<__ubuf__ const uint64_t*>(batchIdsUb.GetPhyAddr());
-            __ubuf__ const uint64_t* bWts64 = reinterpret_cast<__ubuf__ const uint64_t*>(batchWtsUb.GetPhyAddr());
-            __ubuf__ uint64_t* stInv64[3] = {
-                reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[0].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[1].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[2].GetPhyAddr())};
-            __ubuf__ uint64_t* stWt64[3] = {
-                reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[0].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[1].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[2].GetPhyAddr())};
-            __ubuf__ int32_t* stRowPtr[3] = {
-                reinterpret_cast<__ubuf__ int32_t*>(stRowUb[0].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(stRowUb[1].GetPhyAddr()),
-                reinterpret_cast<__ubuf__ int32_t*>(stRowUb[2].GetPhyAddr())};
             __gm__ uint4* routedXDataGm4 = reinterpret_cast<__gm__ uint4*>(WsPtr(t_.offRoutedXFp4));
             __gm__ uint64_t* routedXScaleGm64 = reinterpret_cast<__gm__ uint64_t*>(WsPtr(t_.offRoutedXScale));
 
@@ -3866,69 +3990,129 @@ private:
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
 
-            for (uint32_t h = 0U; h < t_.headsLocal; ++h) {
-                if (E > 256U && (h << 8U) < E && h != cachedBank) {
-                    if (cachedBank != 0xFFFFFFFFU) {
-                        const uint32_t oldBase = cachedBank << 8U;
-                        const uint32_t oldCnt = (oldBase + 256U <= E) ? 256U : (E - oldBase);
-                        for (uint32_t e = 0U; e < oldCnt; ++e) myOffPtr[oldBase + e] = localOffStack[e];
+            bool allHeadsPure = (t_.headsLocal <= 16U);
+            for (uint32_t hi = 0U; hi < t_.headsLocal && allHeadsPure; ++hi) {
+                if (headBankBucket[hi] == 0xFFU) allHeadsPure = false;
+            }
+
+            if (allHeadsPure) {
+                // Double-buffered bank-pure metadata in [229376..244224) (< 248KB): ZERO MTE2_S & MTE3_S batch stalls!
+                AscendC::LocalTensor<int32_t> dbIdsUb[2] = {
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECIN, 229376U, kSimtRBatch * k),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECIN, 236800U, kSimtRBatch * k)};
+                AscendC::LocalTensor<float> dbWtsUb[2] = {
+                    AscendC::LocalTensor<float>(AscendC::TPosition::VECIN, 231680U, kSimtRBatch * k),
+                    AscendC::LocalTensor<float>(AscendC::TPosition::VECIN, 239104U, kSimtRBatch * k)};
+                AscendC::LocalTensor<int32_t> dbInvUb[2] = {
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 233984U, kSimtRBatch * k),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 241408U, kSimtRBatch * k)};
+                AscendC::LocalTensor<int32_t> dbRowUb[2] = {
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 236288U, kSimtRBatch),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 243712U, kSimtRBatch)};
+                __ubuf__ const uint64_t* dbIds64[2] = {
+                    reinterpret_cast<__ubuf__ const uint64_t*>(dbIdsUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ const uint64_t*>(dbIdsUb[1].GetPhyAddr())};
+                __ubuf__ uint64_t* dbInv64[2] = {
+                    reinterpret_cast<__ubuf__ uint64_t*>(dbInvUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint64_t*>(dbInvUb[1].GetPhyAddr())};
+                __ubuf__ int32_t* dbRowPtr[2] = {
+                    reinterpret_cast<__ubuf__ int32_t*>(dbRowUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int32_t*>(dbRowUb[1].GetPhyAddr())};
+
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(4);
+                AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(5);
+
+                for (uint32_t h = 0U; h < t_.headsLocal; ++h) {
+                    if (E > 256U && (h << 8U) < E && h != cachedBank) {
+                        if (cachedBank != 0xFFFFFFFFU) {
+                            const uint32_t oldBase = cachedBank << 8U;
+                            const uint32_t oldCnt = (oldBase + 256U <= E) ? 256U : (E - oldBase);
+                            for (uint32_t e = 0U; e < oldCnt; ++e) myOffPtr[oldBase + e] = localOffStack[e];
+                        }
+                        const uint32_t newBase = h << 8U;
+                        const uint32_t newCnt = (newBase + 256U <= E) ? 256U : (E - newBase);
+                        for (uint32_t e = 0U; e < newCnt; ++e) localOffStack[e] = myOffPtr[newBase + e];
+                        cachedBank = h;
                     }
-                    const uint32_t newBase = h << 8U;
-                    const uint32_t newCnt = (newBase + 256U <= E) ? 256U : (E - newBase);
-                    for (uint32_t e = 0U; e < newCnt; ++e) localOffStack[e] = myOffPtr[newBase + e];
-                    cachedBank = h;
-                }
-                const uint8_t pureB = (h < 16U) ? headBankBucket[h] : 0xFFU;
-                const uint32_t hRowBeg = h * t_.numTokens + myHeadStart;
-                const uint32_t hRowEnd = h * t_.numTokens + myHeadEnd;
-                for (uint32_t rBase = hRowBeg; rBase < hRowEnd; rBase += kSimtRBatch) {
-                    const uint32_t cntR = (rBase + kSimtRBatch <= hRowEnd) ? kSimtRBatch : (hRowEnd - rBase);
-                    const uint32_t elems = cntR * k;
-                    AscendC::DataCopyExtParams bParams{1, static_cast<uint32_t>(elems * sizeof(int32_t)), 0, 0, 0};
-                    AscendC::DataCopyPad(batchIdsUb, topkIdsGlobal[static_cast<uint64_t>(rBase) * k], bParams,
-                                         kPadZero);
-                    AscendC::DataCopyPad(batchWtsUb, topkWtsGlobal[static_cast<uint64_t>(rBase) * k], bParams, kFltPad);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(4);
+                    const uint8_t pureB = headBankBucket[h];
+                    const uint32_t hRowBeg = h * t_.numTokens + myHeadStart;
+                    const uint32_t hRowEnd = h * t_.numTokens + myHeadEnd;
+                    if (hRowBeg >= hRowEnd) continue;
 
-                    // Pre-issue sub-batch 0 x-load on PIPE_MTE2 so it overlaps PIPE_S!
-                    const uint32_t cur0 = (cntR < kSimtSub) ? cntR : kSimtSub;
-                    const uint32_t p0 = globalSubIter & 1U;
-                    auto& inUbInit = (p0 == 0U) ? inUb0 : inUb1;
-                    AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p0);
-                    AscendC::DataCopy(inUbInit, xGlobal[static_cast<uint64_t>(rBase) * 256ULL], cur0 * 256U);
-                    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p0);
+                    // Pre-issue batch 0 metadata load into slot 0
+                    {
+                        const uint32_t cnt0 = (hRowBeg + kSimtRBatch <= hRowEnd) ? kSimtRBatch : (hRowEnd - hRowBeg);
+                        AscendC::DataCopyExtParams bP0{1, static_cast<uint32_t>(cnt0 * k * sizeof(int32_t)), 0, 0, 0};
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(4);
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(4);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(4);
+                        AscendC::DataCopyPad(dbIdsUb[0], topkIdsGlobal[static_cast<uint64_t>(hRowBeg) * k], bP0,
+                                             kPadZero);
+                        AscendC::DataCopyPad(dbWtsUb[0], topkWtsGlobal[static_cast<uint64_t>(hRowBeg) * k], bP0,
+                                             kFltPad);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(4);
+                    }
 
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(4);
-                    uint32_t bCnt[3] = {0U, 0U, 0U};
+                    uint32_t mb = 0U;
+                    for (uint32_t rBase = hRowBeg; rBase < hRowEnd; rBase += kSimtRBatch, mb ^= 1U) {
+                        const uint32_t cntR = (rBase + kSimtRBatch <= hRowEnd) ? kSimtRBatch : (hRowEnd - rBase);
+                        const uint32_t evCur = 4U + mb;
+                        const uint32_t nxtMb = mb ^ 1U;
+                        const uint32_t evNxt = 4U + nxtMb;
 
-                    for (uint32_t i = 0U; i < cntR; i += kSimtSub, ++globalSubIter) {
-                        const uint32_t curRows = (i + kSimtSub <= cntR) ? kSimtSub : (cntR - i);
-                        const uint32_t p = globalSubIter & 1U;
-                        auto& inUb = (p == 0U) ? inUb0 : inUb1;
+                        // Pre-issue sub-batch 0 x-load on PIPE_MTE2 so it overlaps PIPE_S!
+                        const uint32_t cur0 = (cntR < kSimtSub) ? cntR : kSimtSub;
+                        const uint32_t p0 = globalSubIter & 1U;
+                        auto& inUbInit = (p0 == 0U) ? inUb0 : inUb1;
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p0);
+                        AscendC::DataCopy(inUbInit, xGlobal[static_cast<uint64_t>(rBase) * 256ULL], cur0 * 256U);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p0);
 
-                        // Prefetch next 24 BF16 rows while PIPE_S prepares pRows[p] & PIPE_V runs quant+SIMT!
-                        if (i + kSimtSub < cntR) {
-                            const uint32_t nxtRows = (i + 2U * kSimtSub <= cntR) ? kSimtSub : (cntR - (i + kSimtSub));
-                            auto& nxtUb = (p == 0U) ? inUb1 : inUb0;
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p ^ 1U);
-                            AscendC::DataCopy(nxtUb, xGlobal[static_cast<uint64_t>(rBase + i + kSimtSub) * 256ULL],
-                                              nxtRows * 256U);
-                            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p ^ 1U);
+                        // Wait current batch metadata (already arrived during previous batch!) & prefetch next batch!
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(evCur);
+                        if (rBase + kSimtRBatch < hRowEnd) {
+                            const uint32_t nxtBase = rBase + kSimtRBatch;
+                            const uint32_t nxtCnt =
+                                (nxtBase + kSimtRBatch <= hRowEnd) ? kSimtRBatch : (hRowEnd - nxtBase);
+                            AscendC::DataCopyExtParams bPN{
+                                1, static_cast<uint32_t>(nxtCnt * k * sizeof(int32_t)), 0, 0, 0};
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(evNxt);
+                            AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(evNxt);
+                            AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(evNxt);
+                            AscendC::DataCopyPad(dbIdsUb[nxtMb], topkIdsGlobal[static_cast<uint64_t>(nxtBase) * k],
+                                                 bPN, kPadZero);
+                            AscendC::DataCopyPad(dbWtsUb[nxtMb], topkWtsGlobal[static_cast<uint64_t>(nxtBase) * k],
+                                                 bPN, kFltPad);
+                            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(evNxt);
                         }
 
-                        // Wait ONLY on this ping-pong slot p -> ZERO V_S stall against slot p^1's in-flight SimtScatter!
-                        AscendC::WaitFlag<AscendC::HardEvent::V_S>(p);
-                        __ubuf__ uint64_t* dstP64 = scatterPRows64[p];
-                        if (pureB != 0xFFU) {
-                            // Bank-pure head fast path: ZERO branch/mx, ZERO scalar bWts->stWt copy (flush batchWtsUb directly)!
-                            __ubuf__ uint64_t* invDst64 = stInv64[pureB];
-                            __ubuf__ int32_t* rowDstPtr = stRowPtr[pureB];
+                        __ubuf__ const uint64_t* ids64 = dbIds64[mb];
+                        __ubuf__ uint64_t* invDst64 = dbInv64[mb];
+                        __ubuf__ int32_t* rowDstPtr = dbRowPtr[mb];
+
+                        for (uint32_t i = 0U; i < cntR; i += kSimtSub, ++globalSubIter) {
+                            const uint32_t curRows = (i + kSimtSub <= cntR) ? kSimtSub : (cntR - i);
+                            const uint32_t p = globalSubIter & 1U;
+                            auto& inUb = (p == 0U) ? inUb0 : inUb1;
+
+                            if (i + kSimtSub < cntR) {
+                                const uint32_t nxtRows =
+                                    (i + 2U * kSimtSub <= cntR) ? kSimtSub : (cntR - (i + kSimtSub));
+                                auto& nxtUb = (p == 0U) ? inUb1 : inUb0;
+                                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p ^ 1U);
+                                AscendC::DataCopy(nxtUb, xGlobal[static_cast<uint64_t>(rBase + i + kSimtSub) * 256ULL],
+                                                  nxtRows * 256U);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p ^ 1U);
+                            }
+
+                            AscendC::WaitFlag<AscendC::HardEvent::V_S>(p);
+                            __ubuf__ uint64_t* dstP64 = scatterPRows64[p];
                             for (uint32_t j = 0U; j < curRows; ++j) {
                                 const uint32_t tokIdx = i + j;
                                 const uint32_t pairBase = tokIdx * 3U;
-                                const uint64_t id01 = bIds64[pairBase + 0U];
-                                const uint64_t id23 = bIds64[pairBase + 1U];
-                                const uint64_t id45 = bIds64[pairBase + 2U];
+                                const uint64_t id01 = ids64[pairBase + 0U];
+                                const uint64_t id23 = ids64[pairBase + 1U];
+                                const uint64_t id45 = ids64[pairBase + 2U];
                                 const int32_t p0v = localOffStack[id01 & 255ULL]++;
                                 const int32_t p1v = localOffStack[(id01 >> 32U) & 255ULL]++;
                                 const int32_t p2v = localOffStack[id23 & 255ULL]++;
@@ -3949,7 +4133,140 @@ private:
                                 invDst64[pairBase + 2U] = p45;
                                 rowDstPtr[tokIdx] = static_cast<int32_t>(rBase + tokIdx);
                             }
-                        } else {
+                            AscendC::SetFlag<AscendC::HardEvent::S_V>(p);
+
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(p);
+                            QuantizeUbBf16ToMx<fp4x2_e2m1_t>(
+                                reinterpret_cast<__ubuf__ bfloat16_t*>(inUb.GetPhyAddr()), simtMaxExpPtr, simtRecipPtr,
+                                qOutSimtPtr, sRawSimtPtr, curRows * 256U);
+                            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(p);
+
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::WaitFlag<AscendC::HardEvent::S_V>(p);
+                            AscendC::Simt::VF_CALL<SimtScatterMxFp4D256>(
+                                AscendC::Simt::Dim3(1024U), routedXDataGm4, routedXScaleGm64,
+                                reinterpret_cast<__ubuf__ const uint4*>(qOutSimtPtr),
+                                reinterpret_cast<__ubuf__ const uint64_t*>(sRawSimtPtr), scatterPRowsPtr[p], curRows);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::SetFlag<AscendC::HardEvent::V_S>(p);
+
+                            // Hybrid phase-lead Bresenham: mid-loop pairs drain 1/2-step early (0us AIC stall),
+                            // while final pair drains right at s3 completion (0us leftover s3 after SharedGMM1)!
+                            ++subBatchDone;
+                            if (nextPairTask < totalPairs) {
+                                const bool isLastRem = (pairsDrained + 1U >= remPairs);
+                                const bool shouldDrain =
+                                    (totalSubBatches <= remPairs) ||
+                                    (isLastRem
+                                         ? (subBatchDone >= totalSubBatches)
+                                         : ((2U * subBatchDone) * remPairs >= (2U * pairsDrained + 1U) * totalSubBatches));
+                                if (shouldDrain) {
+                                    ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI,
+                                                                 shDstData, shDstScale, shGatePtr, shUpPtr,
+                                                                 shQUb, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+                                    nextPairTask += t_.blockDim;
+                                    ++pairsDrained;
+                                }
+                            }
+                        }
+
+                        // Async MTE3 flush of slot `mb` (ZERO synchronous MTE3_S wait — overlaps next batch!)
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(evCur);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(evCur);
+                        AscendC::DataCopyExtParams invP{1, static_cast<uint32_t>(cntR * 6U * sizeof(int32_t)), 0, 0, 0};
+                        AscendC::DataCopyExtParams rowP{1, static_cast<uint32_t>(cntR * sizeof(int32_t)), 0, 0, 0};
+                        AscendC::DataCopyPad(invMapGlobal[static_cast<uint64_t>(gmCurB[pureB]) * 6U], dbInvUb[mb],
+                                             invP);
+                        AscendC::DataCopyPad(orderedWtsGlobal[static_cast<uint64_t>(gmCurB[pureB]) * 6U], dbWtsUb[mb],
+                                             invP);
+                        AscendC::DataCopyPad(orderedRowGlobal[gmCurB[pureB]], dbRowUb[mb], rowP);
+                        gmCurB[pureB] += cntR;
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(evCur);
+                    }
+                }
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(4);
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(5);
+            } else {
+                AscendC::LocalTensor<int32_t> batchIdsUb(AscendC::TPosition::VECIN, 229376U, kSimtRBatch * k);
+                AscendC::LocalTensor<float> batchWtsUb(AscendC::TPosition::VECIN, 231680U, kSimtRBatch * k);
+                AscendC::LocalTensor<int32_t> stInvUb[3] = {
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 233984U, kSimtRBatch * k),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 236288U, kSimtRBatch * k),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 238592U, kSimtRBatch * k)};
+                AscendC::LocalTensor<float> stWtUb[3] = {
+                    AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 240896U, kSimtRBatch * k),
+                    AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 243200U, kSimtRBatch * k),
+                    AscendC::LocalTensor<float>(AscendC::TPosition::VECOUT, 245504U, kSimtRBatch * k)};
+                AscendC::LocalTensor<int32_t> stRowUb[3] = {
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 247808U, kSimtRBatch),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 248320U, kSimtRBatch),
+                    AscendC::LocalTensor<int32_t>(AscendC::TPosition::VECOUT, 248832U, kSimtRBatch)};
+                __ubuf__ const uint64_t* bIds64 = reinterpret_cast<__ubuf__ const uint64_t*>(batchIdsUb.GetPhyAddr());
+                __ubuf__ const uint64_t* bWts64 = reinterpret_cast<__ubuf__ const uint64_t*>(batchWtsUb.GetPhyAddr());
+                __ubuf__ uint64_t* stInv64[3] = {
+                    reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[1].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint64_t*>(stInvUb[2].GetPhyAddr())};
+                __ubuf__ uint64_t* stWt64[3] = {
+                    reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[1].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ uint64_t*>(stWtUb[2].GetPhyAddr())};
+                __ubuf__ int32_t* stRowPtr[3] = {
+                    reinterpret_cast<__ubuf__ int32_t*>(stRowUb[0].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int32_t*>(stRowUb[1].GetPhyAddr()),
+                    reinterpret_cast<__ubuf__ int32_t*>(stRowUb[2].GetPhyAddr())};
+
+                for (uint32_t h = 0U; h < t_.headsLocal; ++h) {
+                    if (E > 256U && (h << 8U) < E && h != cachedBank) {
+                        if (cachedBank != 0xFFFFFFFFU) {
+                            const uint32_t oldBase = cachedBank << 8U;
+                            const uint32_t oldCnt = (oldBase + 256U <= E) ? 256U : (E - oldBase);
+                            for (uint32_t e = 0U; e < oldCnt; ++e) myOffPtr[oldBase + e] = localOffStack[e];
+                        }
+                        const uint32_t newBase = h << 8U;
+                        const uint32_t newCnt = (newBase + 256U <= E) ? 256U : (E - newBase);
+                        for (uint32_t e = 0U; e < newCnt; ++e) localOffStack[e] = myOffPtr[newBase + e];
+                        cachedBank = h;
+                    }
+                    const uint32_t hRowBeg = h * t_.numTokens + myHeadStart;
+                    const uint32_t hRowEnd = h * t_.numTokens + myHeadEnd;
+                    for (uint32_t rBase = hRowBeg; rBase < hRowEnd; rBase += kSimtRBatch) {
+                        const uint32_t cntR = (rBase + kSimtRBatch <= hRowEnd) ? kSimtRBatch : (hRowEnd - rBase);
+                        const uint32_t elems = cntR * k;
+                        AscendC::DataCopyExtParams bParams{1, static_cast<uint32_t>(elems * sizeof(int32_t)), 0, 0, 0};
+                        AscendC::DataCopyPad(batchIdsUb, topkIdsGlobal[static_cast<uint64_t>(rBase) * k], bParams,
+                                             kPadZero);
+                        AscendC::DataCopyPad(batchWtsUb, topkWtsGlobal[static_cast<uint64_t>(rBase) * k], bParams,
+                                             kFltPad);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(4);
+
+                        const uint32_t cur0 = (cntR < kSimtSub) ? cntR : kSimtSub;
+                        const uint32_t p0 = globalSubIter & 1U;
+                        auto& inUbInit = (p0 == 0U) ? inUb0 : inUb1;
+                        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p0);
+                        AscendC::DataCopy(inUbInit, xGlobal[static_cast<uint64_t>(rBase) * 256ULL], cur0 * 256U);
+                        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p0);
+
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(4);
+                        uint32_t bCnt[3] = {0U, 0U, 0U};
+
+                        for (uint32_t i = 0U; i < cntR; i += kSimtSub, ++globalSubIter) {
+                            const uint32_t curRows = (i + kSimtSub <= cntR) ? kSimtSub : (cntR - i);
+                            const uint32_t p = globalSubIter & 1U;
+                            auto& inUb = (p == 0U) ? inUb0 : inUb1;
+
+                            if (i + kSimtSub < cntR) {
+                                const uint32_t nxtRows =
+                                    (i + 2U * kSimtSub <= cntR) ? kSimtSub : (cntR - (i + kSimtSub));
+                                auto& nxtUb = (p == 0U) ? inUb1 : inUb0;
+                                AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(p ^ 1U);
+                                AscendC::DataCopy(nxtUb, xGlobal[static_cast<uint64_t>(rBase + i + kSimtSub) * 256ULL],
+                                                  nxtRows * 256U);
+                                AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(p ^ 1U);
+                            }
+
+                            AscendC::WaitFlag<AscendC::HardEvent::V_S>(p);
+                            __ubuf__ uint64_t* dstP64 = scatterPRows64[p];
                             for (uint32_t j = 0U; j < curRows; ++j) {
                                 const uint32_t tokIdx = i + j;
                                 const uint32_t pairBase = tokIdx * 3U;
@@ -3995,62 +4312,52 @@ private:
                                 stWt64[bId][dstL * 3U + 2U] = bWts64[pairBase + 2U];
                                 stRowPtr[bId][dstL] = static_cast<int32_t>(rBase + tokIdx);
                             }
-                        }
-                        AscendC::SetFlag<AscendC::HardEvent::S_V>(p);
+                            AscendC::SetFlag<AscendC::HardEvent::S_V>(p);
 
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(p);
-                        QuantizeUbBf16ToMx<fp4x2_e2m1_t>(
-                            reinterpret_cast<__ubuf__ bfloat16_t*>(inUb.GetPhyAddr()), simtMaxExpPtr, simtRecipPtr,
-                            qOutSimtPtr[p], sRawSimtPtr[p], curRows * 256U);
-                        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(p);
+                            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(p);
+                            QuantizeUbBf16ToMx<fp4x2_e2m1_t>(
+                                reinterpret_cast<__ubuf__ bfloat16_t*>(inUb.GetPhyAddr()), simtMaxExpPtr, simtRecipPtr,
+                                qOutSimtPtr, sRawSimtPtr, curRows * 256U);
+                            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(p);
 
-                        // ONE SIMT call scatters curRows x 6 routes from ping-pong UB[p*4KB .. (p+1)*4KB) to GM!
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::WaitFlag<AscendC::HardEvent::S_V>(p);
-                        AscendC::Simt::VF_CALL<SimtScatterMxFp4D256>(
-                            AscendC::Simt::Dim3(1024U), routedXDataGm4, routedXScaleGm64,
-                            reinterpret_cast<__ubuf__ const uint4*>(qOutSimtPtr[p]),
-                            reinterpret_cast<__ubuf__ const uint64_t*>(sRawSimtPtr[p]), scatterPRowsPtr[p], curRows);
-                        AscendC::PipeBarrier<PIPE_V>();
-                        AscendC::SetFlag<AscendC::HardEvent::V_S>(p);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::WaitFlag<AscendC::HardEvent::S_V>(p);
+                            AscendC::Simt::VF_CALL<SimtScatterMxFp4D256>(
+                                AscendC::Simt::Dim3(1024U), routedXDataGm4, routedXScaleGm64,
+                                reinterpret_cast<__ubuf__ const uint4*>(qOutSimtPtr),
+                                reinterpret_cast<__ubuf__ const uint64_t*>(sRawSimtPtr), scatterPRowsPtr[p], curRows);
+                            AscendC::PipeBarrier<PIPE_V>();
+                            AscendC::SetFlag<AscendC::HardEvent::V_S>(p);
 
-                        // Fine-grained Bresenham SharedGMM1 L0C->UB drain every ~5us -> ZERO AIC SlotAFree stalls!
-                        ++subBatchDone;
-                        if (nextPairTask < totalPairs) {
-                            const bool shouldDrain = (totalSubBatches <= remPairs) ||
-                                                     (subBatchDone * remPairs > pairsDrained * totalSubBatches);
-                            if (shouldDrain) {
-                                ConsumeSharedPairFromUb<16U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI,
-                                                             shSubIter, shDstData, shDstScale, shGatePtr, shUpPtr,
-                                                             shActPtr, shQUb0, shQUb1, shMaxExpPtr, shRecipPtr,
-                                                             shScaleAllUb);
-                                nextPairTask += t_.blockDim;
-                                ++pairsDrained;
+                            ++subBatchDone;
+                            if (nextPairTask < totalPairs) {
+                                const bool isLastRem = (pairsDrained + 1U >= remPairs);
+                                const bool shouldDrain =
+                                    (totalSubBatches <= remPairs) ||
+                                    (isLastRem
+                                         ? (subBatchDone >= totalSubBatches)
+                                         : ((2U * subBatchDone) * remPairs >= (2U * pairsDrained + 1U) * totalSubBatches));
+                                if (shouldDrain) {
+                                    ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI,
+                                                                 shDstData, shDstScale, shGatePtr, shUpPtr,
+                                                                 shQUb, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+                                    nextPairTask += t_.blockDim;
+                                    ++pairsDrained;
+                                }
                             }
                         }
-                    }
 
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(4);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(4);
-                    AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(4);
-                    AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(4);
-                    if (pureB != 0xFFU) {
-                        AscendC::DataCopyExtParams invP{1, static_cast<uint32_t>(cntR * 6U * sizeof(int32_t)), 0, 0, 0};
-                        AscendC::DataCopyExtParams rowP{1, static_cast<uint32_t>(cntR * sizeof(int32_t)), 0, 0, 0};
-                        AscendC::DataCopyPad(invMapGlobal[static_cast<uint64_t>(gmCurB[pureB]) * 6U], stInvUb[pureB],
-                                             invP);
-                        AscendC::DataCopyPad(orderedWtsGlobal[static_cast<uint64_t>(gmCurB[pureB]) * 6U], batchWtsUb,
-                                             invP);
-                        AscendC::DataCopyPad(orderedRowGlobal[gmCurB[pureB]], stRowUb[pureB], rowP);
-                        gmCurB[pureB] += cntR;
-                    } else {
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(4);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(4);
+                        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(4);
+                        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(4);
                         for (uint32_t bId = 0U; bId < 3U; ++bId) {
                             const uint32_t cb = bCnt[bId];
                             if (cb > 0U) {
-                                AscendC::DataCopyExtParams invP{1, static_cast<uint32_t>(cb * 6U * sizeof(int32_t)), 0,
-                                                                0, 0};
-                                AscendC::DataCopyExtParams rowP{1, static_cast<uint32_t>(cb * sizeof(int32_t)), 0, 0,
-                                                                0};
+                                AscendC::DataCopyExtParams invP{
+                                    1, static_cast<uint32_t>(cb * 6U * sizeof(int32_t)), 0, 0, 0};
+                                AscendC::DataCopyExtParams rowP{
+                                    1, static_cast<uint32_t>(cb * sizeof(int32_t)), 0, 0, 0};
                                 AscendC::DataCopyPad(invMapGlobal[static_cast<uint64_t>(gmCurB[bId]) * 6U],
                                                      stInvUb[bId], invP);
                                 AscendC::DataCopyPad(orderedWtsGlobal[static_cast<uint64_t>(gmCurB[bId]) * 6U],
@@ -4059,9 +4366,9 @@ private:
                                 gmCurB[bId] += cb;
                             }
                         }
+                        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(4);
+                        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(4);
                     }
-                    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(4);
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(4);
                 }
             }
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
@@ -4264,9 +4571,9 @@ private:
                     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(p);
 
                     if (nextPairTask < totalPairs && pairTick == 0U) {
-                        ConsumeSharedPairFromUb<16U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI,
-                                                     shSubIter, shDstData, shDstScale, shGatePtr, shUpPtr, shActPtr,
-                                                     shQUb0, shQUb1, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+                        ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shDstData,
+                                                     shDstScale, shGatePtr, shUpPtr, shQUb, shMaxExpPtr, shRecipPtr,
+                                                     shScaleAllUb);
                         nextPairTask += t_.blockDim;
                     }
                     if (++pairTick >= pairInterval) pairTick = 0U;
@@ -4301,32 +4608,19 @@ private:
         // for fast 64-row double-buffered single-shot tail (cuts final pair post-SlotAFree drain!).
         // AIV 0 builds the Stage 2 LPT schedule in UB [131KB..229KB) right after sending SlotAFree on its
         // first ShActTail tile -> 100% hidden inside AIC 0's ~17us SharedGMM1 compute window (0.0us overhead)!
-        bool schedBuilt = false;
-        if (nextPairTask < totalPairs) {
-            AscendC::LocalTensor<bfloat16_t> shTailActUb(AscendC::TPosition::VECCALC, 0U, 32U * kShUbW);
-            AscendC::LocalTensor<int8_t> shTailQUb0(AscendC::TPosition::VECOUT, 16384U, 32U * kShUbW);
-            AscendC::LocalTensor<int8_t> shTailQUb1(AscendC::TPosition::VECOUT, 24576U, 32U * kShUbW);
-            AscendC::LocalTensor<uint16_t> shTailMaxUb(AscendC::TPosition::VECCALC, 32768U, 32U * 8U);
-            AscendC::LocalTensor<uint16_t> shTailRecUb(AscendC::TPosition::VECCALC, 33792U, 32U * 8U);
-            __ubuf__ bfloat16_t* tActPtr = reinterpret_cast<__ubuf__ bfloat16_t*>(shTailActUb.GetPhyAddr());
-            __ubuf__ uint16_t* tMaxPtr = reinterpret_cast<__ubuf__ uint16_t*>(shTailMaxUb.GetPhyAddr());
-            __ubuf__ uint16_t* tRecPtr = reinterpret_cast<__ubuf__ uint16_t*>(shTailRecUb.GetPhyAddr());
-            while (nextPairTask < totalPairs) {
-                ConsumeSharedPairFromUb<32U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shSubIter,
-                                             shDstData, shDstScale, shGatePtr, shUpPtr, tActPtr, shTailQUb0,
-                                             shTailQUb1, tMaxPtr, tRecPtr, shScaleAllUb);
-                nextPairTask += t_.blockDim;
-                if (subBlockIdx_ == 0U && !schedBuilt && nextPairTask < totalPairs) {
-                    BuildMyStage2ScheduleAtUb(36864U, 24576U, enableEarlyUnp, eReady1, eChk1, hasChk2, eReady2, eChk2);
-                    schedBuilt = true;
-                }
+        while (nextPairTask < totalPairs) {
+            ConsumeSharedPairFromUb<64U>(nextPairTask, nPairs, S, shM, SI, scaleColsSI, shDstData, shDstScale,
+                                         shGatePtr, shUpPtr, shQUb, shMaxExpPtr, shRecipPtr, shScaleAllUb);
+            nextPairTask += t_.blockDim;
+            if (subBlockIdx_ == 0U && !schedBuilt && nextPairTask < totalPairs) {
+                BuildMyStage2ScheduleAtUb(0U, 45056U, enableEarlyUnp, eReady1, eChk1, hasChk2, eReady2, eChk2);
+                schedBuilt = true;
             }
         }
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(2);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(3);
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(6);
         if (subBlockIdx_ == 0U && !schedBuilt) {
-            BuildMyStage2ScheduleAtUb(36864U, 24576U, enableEarlyUnp, eReady1, eChk1, hasChk2, eReady2, eChk2);
+            BuildMyStage2ScheduleAtUb(0U, 45056U, enableEarlyUnp, eReady1, eChk1, hasChk2, eReady2, eChk2);
         }
 
         // Single all-AIV barrier guarantees BOTH InitRoutingDone AND SharedActDone before signaling AIC!
